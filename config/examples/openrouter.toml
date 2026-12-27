@@ -1,0 +1,24 @@
+# Podcasts using a hosted OpenAI-compatible LLM (OpenRouter shown). The API key is read from a file.
+
+[storage]
+data_dir = "/var/lib/voxloom"
+
+[source]
+kind = "bookorbit"
+base_url = "https://books.example.com"
+api_key = { file = "/run/credentials/voxloom.service/bookorbit-key" }   # read-only, library-scoped key (bok_...)
+library_ids = [1]
+
+[providers.openrouter]
+kind = "openai_compatible"
+base_url = "https://openrouter.ai/api/v1"
+api_key = { file = "/run/credentials/voxloom.service/openrouter-key" }
+
+[providers.tts]
+kind = "tts"
+base_url = "http://127.0.0.1:8880/v1"
+
+[generators.podcast.command]
+program = "/opt/podcast-creator/run-podcast.sh"
+args = ["--source", "{input}", "--out", "{output_dir}"]
+env_passthrough = ["PATH", "HOME", "LANG"]

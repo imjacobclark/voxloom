@@ -1,0 +1,32 @@
+# Integration-test environment: Voxloom plus Audiobookshelf. Local development only.
+# Audiobookshelf is published on loopback only. No credentials are defined here; create the
+# admin account and API token through its UI and mount the token as a file.
+services:
+  audiobookshelf:
+    image: ghcr.io/advplyr/audiobookshelf:latest   # pin a digest for reproducible runs
+    ports:
+      - "127.0.0.1:13378:80"
+    volumes:
+      - abs-config:/config
+      - abs-metadata:/metadata
+      - abs-audiobooks:/audiobooks
+      - abs-podcasts:/podcasts
+  voxloom:
+    build: .
+    command: ["serve"]
+    depends_on: [audiobookshelf]
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      VOXLOOM_CONFIG: /etc/voxloom/config.toml
+    volumes:
+      # git-ignored; copy from config/examples. Inside a container the server must bind 0.0.0.0 and set [auth].token.
+      - ./config/local:/etc/voxloom:ro
+      - ./tests/fixtures/books:/srv/library/ebooks:ro
+      - voxloom-data:/var/lib/voxloom
+volumes:
+  abs-config: {}
+  abs-metadata: {}
+  abs-audiobooks: {}
+  abs-podcasts: {}
+  voxloom-data: {}

@@ -1,0 +1,22 @@
+# Podcasts using a local Ollama server for the script and a local OpenAI-compatible TTS server.
+# Voxloom probes these endpoints and refers to them by name in profiles; the podcast tool does the inference.
+
+[storage]
+data_dir = "/var/lib/voxloom"
+
+[source]
+kind = "folder"
+path = "/srv/library/ebooks"
+
+[providers.ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+
+[providers.tts]
+kind = "tts"
+base_url = "http://127.0.0.1:8880/v1"      # for example a Kokoro or XTTS server exposing /v1
+
+[generators.podcast.command]
+program = "/opt/podcast-creator/run-podcast.sh"
+args = ["--source", "{input}", "--out", "{output_dir}", "--language", "{language}"]
+timeout_secs = 28800

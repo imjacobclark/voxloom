@@ -1,0 +1,37 @@
+# Minimal Voxloom configuration: watch a folder of ebooks, generate with local command-line tools,
+# publish to Audiobookshelf. Every value below is a placeholder; replace paths and ids for your system.
+# Secrets are never written here; point at a file (for example a systemd credential) or an env var.
+
+[server]
+bind = "127.0.0.1:8787"          # loopback by default; Voxloom never opens firewall ports itself
+
+[auth]
+token = { file = "/run/credentials/voxloom.service/api-token" }
+
+[storage]
+data_dir = "/var/lib/voxloom"
+
+[worker]
+concurrency = 1
+auto_generate = []                # e.g. ["audiobook"] to enqueue automatically for new books
+
+[source]
+kind = "folder"
+path = "/srv/library/ebooks"
+
+[audiobookshelf]
+base_url = "http://127.0.0.1:13378"
+api_token = { file = "/run/credentials/voxloom.service/abs-token" }
+audiobook_library_id = "REPLACE_WITH_LIBRARY_ID"
+audiobook_folder_id  = "REPLACE_WITH_FOLDER_ID"
+podcast_library_id   = "REPLACE_WITH_PODCAST_LIBRARY_ID"
+podcast_folder_id    = "REPLACE_WITH_PODCAST_FOLDER_ID"
+
+# Argument templates; {input} {output_dir} {language} {voice} {title} are substituted. No shell is used.
+# Check the flags against the ebook2audiobook version you deploy: Voxloom does not assume any.
+[generators.audiobook]
+ffprobe = "/usr/bin/ffprobe"
+[generators.audiobook.command]
+program = "/opt/ebook2audiobook/run-headless.sh"
+args = ["--ebook", "{input}", "--output_dir", "{output_dir}", "--language", "{language}"]
+timeout_secs = 86400
