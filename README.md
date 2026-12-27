@@ -143,6 +143,10 @@ services.tailscale.enable = true;   # then once: sudo tailscale up
 Set `services.voxloom.publicBaseUrl = "https://<your-node>.<your-tailnet>.ts.net";` and
 `allowedOrigins = [ "https://<your-node>.<your-tailnet>.ts.net" ];` so links and CORS match.
 
+> **Set an API token here too.** Through `tailscale serve`, requests reach Voxloom from loopback, so the
+> loopback-only safety check does not apply and every device on your tailnet could otherwise use the API
+> unauthenticated. Add `credentials.api-token` (and `settings.auth.token.file`, which the module sets for you).
+
 **B. Bind to the Tailscale address and open the port on that interface only:**
 
 ```nix

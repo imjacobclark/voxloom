@@ -497,4 +497,44 @@ mod tests {
         let e = c.validate().unwrap_err();
         assert!(e.contains("allowed_origins") && e.contains("data_dir"));
     }
+
+    const ON_PROVIDER: &str = r#"
+        [providers.nb]
+        kind = "open_notebook"
+        base_url = "http://127.0.0.1:5055"
+        [providers.llm]
+        kind = "ollama"
+        base_url = "http://127.0.0.1:11434"
+    "#;
+
+    fn with(extra: &str) -> Result<(), String> {
+        Config::from_toml(&format!("{MINIMAL}\n{ON_PROVIDER}\n{extra}"))
+            .map_err(|e| e.to_string())?
+            .validate()
+    }
+
+    #[test]
+    fn open_notebook_podcast_generator_is_valid() {
+        with("[generators.podcast.open_notebook]\nprovider = \"nb\"\nepisode_profile = \"e\"\nspeaker_profile = \"s\"").unwrap();
+    }
+
+    #[test]
+    fn open_notebook_requires_speaker_profile() {
+        assert!(with(
+            "[generators.podcast.open_notebook]\nprovider = \"nb\"\nepisode_profile = \"e\""
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn open_notebook_rules_are_enforced() {
+        let wrong_kind = with("[generators.podcast.open_notebook]\nprovider = \"llm\"\nepisode_profile = \"e\"\nspeaker_profile = \"s\"").unwrap_err();
+        assert!(wrong_kind.contains("must have kind"), "{wrong_kind}");
+        let missing = with("[generators.podcast.open_notebook]\nprovider = \"nope\"\nepisode_profile = \"e\"\nspeaker_profile = \"s\"").unwrap_err();
+        assert!(missing.contains("not defined"), "{missing}");
+        let audiobook = with("[generators.audiobook.open_notebook]\nprovider = \"nb\"\nepisode_profile = \"e\"\nspeaker_profile = \"s\"").unwrap_err();
+        assert!(audiobook.contains("podcasts only"), "{audiobook}");
+        let both = with("[generators.podcast.open_notebook]\nprovider = \"nb\"\nepisode_profile = \"e\"\nspeaker_profile = \"s\"\n[generators.podcast.command]\nprogram = \"/bin/true\"").unwrap_err();
+        assert!(both.contains("exactly one"), "{both}");
+    }
 }
