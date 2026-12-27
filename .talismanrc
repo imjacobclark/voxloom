@@ -1,5 +1,8 @@
 # Low-severity entropy hits on prose and source are not blocking; medium and high are.
 threshold: medium
+# GitHub Actions pinned by full commit SHA (required by zizmor) look like hex secrets; allow exactly that shape.
+allowed_patterns:
+  - 'uses: [A-Za-z0-9_./-]+@[0-9a-f]{40}'
 fileignoreconfig:
   - filename: Cargo.lock
     checksum: ""
