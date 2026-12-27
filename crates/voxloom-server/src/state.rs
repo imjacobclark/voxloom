@@ -1,0 +1,97 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use tokio::sync::Notify;
+use voxloom_adapters::persistence::SqliteStore;
+use voxloom_adapters::secret::Secret;
+use voxloom_core::application::{JobService, SyncService};
+use voxloom_core::domain::catalogue::BookId;
+use voxloom_core::domain::configuration::ProfileId;
+use voxloom_core::domain::workflow::{IdempotencyKey, JobKind};
+use voxloom_core::errors::CoreError;
+use voxloom_core::ports::{BookRepository, MediaRepository, ProfileRepository, ProviderProbe};
+
+use crate::metrics::Metrics;
+
+pub const DEFAULT_AUDIOBOOK_PROFILE: &str = "default-audiobook";
+pub const DEFAULT_PODCAST_PROFILE: &str = "default-podcast";
+pub const DEFAULT_SERIES_PROFILE: &str = "default-podcast-series";
+
+pub fn default_profile_for(kind: JobKind) -> &'static str {
+    match kind {
+        JobKind::Audiobook => DEFAULT_AUDIOBOOK_PROFILE,
+        JobKind::Podcast => DEFAULT_PODCAST_PROFILE,
+        JobKind::PodcastSeries => DEFAULT_SERIES_PROFILE,
+    }
+}
+
+/// Non-secret description of a configured integration.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderInfo {
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub jobs: JobService,
+    pub sync: SyncService,
+    pub books: Arc<dyn BookRepository>,
+    pub profiles: Arc<dyn ProfileRepository>,
+    pub media: Arc<dyn MediaRepository>,
+    pub store: SqliteStore,
+    pub metrics: Arc<Metrics>,
+    pub probes: Arc<Vec<Box<dyn ProviderProbe>>>,
+    pub provider_info: Arc<Vec<ProviderInfo>>,
+    pub auth_token: Option<Secret>,
+    pub wake: Arc<Notify>,
+    pub work_dir: PathBuf,
+    pub gpu_metrics: Option<PathBuf>,
+    pub auto_generate: Vec<JobKind>,
+}
+
+impl AppState {
+    pub fn provider_names(&self) -> Vec<&str> {
+        self.provider_info.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    /// Submit a job with the default profile for its kind unless one is given.
+    pub async fn submit(
+        &self,
+        kind: JobKind,
+        book: BookId,
+        profile: Option<&str>,
+        key: Option<IdempotencyKey>,
+    ) -> Result<(voxloom_core::domain::workflow::Job, bool), CoreError> {
+        let profile_id = ProfileId::new(profile.unwrap_or_else(|| default_profile_for(kind)))?;
+        let out = self
+            .jobs
+            .submit(voxloom_core::application::SubmitRequest {
+                kind,
+                book_id: book,
+                profile_id,
+                idempotency_key: key,
+            })
+            .await?;
+        self.wake.notify_one();
+        Ok(out)
+    }
+
+    /// Poll the book source and enqueue configured automatic work for new books.
+    pub async fn sync_and_enqueue(
+        &self,
+    ) -> Result<(voxloom_core::application::SyncReport, usize), CoreError> {
+        let report = self.sync.sync().await?;
+        let mut submitted = 0;
+        for book in &report.new_books {
+            for kind in &self.auto_generate {
+                if self.submit(*kind, *book, None, None).await?.1 {
+                    submitted += 1;
+                }
+            }
+        }
+        Ok((report, submitted))
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "voxloom"
+description = "Voxloom CLI: turn ebooks into audiobooks and source-grounded podcasts, self-hosted."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+voxloom-server.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

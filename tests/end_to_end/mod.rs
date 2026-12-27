@@ -1,0 +1,497 @@
+//! End-to-end workflow tests: real config → real SQLite → real subprocess generator →
+//! mocked Audiobookshelf, driven through the HTTP API. Also covers crash recovery.
+//!
+//! The "generators" are tiny `/bin/sh` scripts that copy the ebook to a fake audio file, so these
+//! tests are CPU-only and need no models, GPU or network.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![cfg(unix)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use voxloom_server::composition::{build, App};
+use voxloom_server::Config;
+use wiremock::matchers::{method, path, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn fixtures() -> String {
+    format!("{}/../../tests/fixtures/books", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn config_toml(data: &Path, abs: &str, gen_extra: &str) -> String {
+    format!(
+        r#"
+[storage]
+data_dir = "{data}"
+
+[worker]
+poll_interval_secs = 1
+retry_base_secs = 1
+max_attempts = 2
+
+[source]
+kind = "folder"
+name = "fixtures"
+path = "{fixtures}"
+
+[audiobookshelf]
+base_url = "{abs}"
+api_token = {{ env = "VOXLOOM_E2E_ABS_TOKEN" }}
+audiobook_library_id = "lib-books"
+audiobook_folder_id = "folder-books"
+podcast_library_id = "lib-pods"
+podcast_folder_id = "folder-pods"
+
+[providers.local-tts]
+kind = "tts"
+base_url = "{abs}/v1"
+
+[generators.audiobook.command]
+program = "/bin/sh"
+args = ["-c", "cp \"$1\" \"$2/book.m4b\"", "sh", "{{input}}", "{{output_dir}}"]
+{gen_extra}
+
+[generators.podcast.command]
+program = "/bin/sh"
+args = ["-c", "cp \"$1\" \"$2/episode.mp3\"", "sh", "{{input}}", "{{output_dir}}"]
+"#,
+        data = data.display(),
+        fixtures = fixtures(),
+    )
+}
+
+async fn mock_abs() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/api/libraries/[^/]+/scan$"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/api/libraries/[^/]+/search$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"book":[{"libraryItem":{"id":"li_1"}}],"podcast":[]})),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn app(data: &Path, abs: &str, gen_extra: &str) -> App {
+    std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
+    build(Config::from_toml(&config_toml(data, abs, gen_extra)).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn call(
+    router: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if body.is_some() {
+        req = req.header("content-type", "application/json");
+    }
+    let req = req
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+async fn wait_for_state(router: &axum::Router, job: &str, want: &str) -> Value {
+    for _ in 0..150 {
+        let (_, j) = call(router, "GET", &format!("/api/v1/jobs/{job}"), None).await;
+        if j["state"] == want {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("job {job} never reached {want}");
+}
+
+#[tokio::test]
+async fn detects_book_generates_both_outputs_and_publishes() {
+    let abs = mock_abs().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), &abs.uri(), "").await;
+    let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(app.worker.run(stop_rx));
+
+    // 1. A new ebook is detected.
+    let (st, sync) = call(&router, "POST", "/api/v1/books/sync", None).await;
+    assert_eq!(st, StatusCode::OK, "{sync}");
+    assert_eq!(sync["new_books"].as_array().unwrap().len(), 1);
+    let (_, books) = call(&router, "GET", "/api/v1/books", None).await;
+    let book = books[0]["id"].as_str().unwrap().to_owned();
+    assert!(
+        books[0].get("file_ref").is_none(),
+        "internal file references are never exposed"
+    );
+    // Re-sync finds nothing new.
+    let (_, again) = call(&router, "POST", "/api/v1/books/sync", None).await;
+    assert_eq!(again["new_books"].as_array().unwrap().len(), 0);
+
+    // 2+3. Combined generation yields two jobs; resubmission is idempotent.
+    let (st, sub) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/books/{book}/generate"),
+        Some(json!({"idempotency_key": "e2e-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{sub}");
+    let jobs = sub["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let (st, dup) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/books/{book}/generate"),
+        Some(json!({"idempotency_key": "e2e-1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dup["jobs"][0]["job"]["id"], jobs[0]["job"]["id"]);
+    assert!(dup["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|j| j["created"] == false));
+
+    // 4. Both complete and are published, with a link back to the book.
+    for j in jobs {
+        let done = wait_for_state(&router, j["job"]["id"].as_str().unwrap(), "completed").await;
+        assert_eq!(done["completed_stages"].as_array().unwrap().len(), 4);
+    }
+    let (_, media) = call(
+        &router,
+        "GET",
+        &format!("/api/v1/media?book_id={book}"),
+        None,
+    )
+    .await;
+    let kinds: Vec<&str> = media
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["kind"].as_str().unwrap())
+        .collect();
+    assert!(
+        kinds.contains(&"audiobook") && kinds.contains(&"podcast"),
+        "{media}"
+    );
+    assert!(media[0]["url"].as_str().unwrap().ends_with("/item/li_1"));
+    assert_eq!(
+        abs.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/api/upload")
+            .count(),
+        2
+    );
+
+    // Observability.
+    let resp = router
+        .clone()
+        .oneshot(Request::get("/api/v1/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        resp.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        text.contains("voxloom_jobs_completed_total{kind=\"audiobook\"} 1"),
+        "{text}"
+    );
+    assert!(text.contains("voxloom_publications_total"));
+    let (st, providers) = call(&router, "GET", "/api/v1/providers?check=true", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(providers
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|p| p["name"] == "local-tts"));
+    assert!(!providers.to_string().contains("e2e-token"));
+
+    // OpenAPI is served and lists the job endpoints.
+    let (_, spec) = call(&router, "GET", "/api/v1/openapi.json", None).await;
+    assert!(spec["paths"]["/api/v1/jobs/{id}/retry"].is_object());
+
+    stop_tx.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn failures_are_visible_retried_and_manually_retryable() {
+    let abs = mock_abs().await;
+    let dir = tempfile::tempdir().unwrap();
+    // Replace the audiobook generator with one that always fails.
+    let toml = config_toml(dir.path(), &abs.uri(), "")
+        .replace("cp \\\"$1\\\" \\\"$2/book.m4b\\\"", "echo boom >&2; exit 3");
+    std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
+    let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+    let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(app.worker.run(stop_rx));
+
+    call(&router, "POST", "/api/v1/books/sync", None).await;
+    let (_, books) = call(&router, "GET", "/api/v1/books", None).await;
+    let book = books[0]["id"].as_str().unwrap().to_owned();
+    let (_, sub) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/books/{book}/audiobook"),
+        None,
+    )
+    .await;
+    let job = sub["jobs"][0]["job"]["id"].as_str().unwrap().to_owned();
+
+    // max_attempts = 2: fails, backs off, fails again and stays failed with an explanation.
+    let mut failed = Value::Null;
+    for _ in 0..80 {
+        let (_, j) = call(&router, "GET", &format!("/api/v1/jobs/{job}"), None).await;
+        if j["state"] == "failed" && j["attempt"] == 2 {
+            failed = j;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(failed["failure"]["stage"], "generating", "{failed}");
+    assert!(failed["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("boom"));
+    assert!(
+        failed["completed_stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "extracting"),
+        "checkpoint kept"
+    );
+
+    // Plain retry is refused (budget spent); forced retry re-queues.
+    let (st, _) = call(&router, "POST", &format!("/api/v1/jobs/{job}/retry"), None).await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    let (st, j) = call(
+        &router,
+        "POST",
+        &format!("/api/v1/jobs/{job}/retry?force=true"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(j["state"], "queued");
+    // Cancel it.
+    let (st, c) = call(&router, "POST", &format!("/api/v1/jobs/{job}/cancel"), None).await;
+    assert!(
+        st == StatusCode::OK && (c["state"] == "cancelled" || c["cancel_requested"] == true),
+        "{c}"
+    );
+
+    stop_tx.send(true).unwrap();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+async fn jobs_survive_a_crash_and_resume_from_checkpoint() {
+    let abs = mock_abs().await;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("generate-started");
+    // The first generate run signals and then hangs, simulating a process killed mid-synthesis.
+    // On the second run (marker exists) it completes. `extract` must not be repeated.
+    let toml = config_toml(dir.path(), &abs.uri(), "").replace(
+        "cp \\\"$1\\\" \\\"$2/book.m4b\\\"",
+        &format!(
+            "if [ -e {m} ]; then cp \\\"$1\\\" \\\"$2/book.m4b\\\"; else touch {m}; sleep 600; fi",
+            m = marker.display()
+        ),
+    );
+    std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
+
+    let job;
+    {
+        let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+        let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let worker = tokio::spawn(app.worker.run(stop_rx));
+        call(&router, "POST", "/api/v1/books/sync", None).await;
+        let (_, books) = call(&router, "GET", "/api/v1/books", None).await;
+        let book = books[0]["id"].as_str().unwrap().to_owned();
+        let (_, sub) = call(
+            &router,
+            "POST",
+            &format!("/api/v1/books/{book}/audiobook"),
+            None,
+        )
+        .await;
+        job = sub["jobs"][0]["job"]["id"].as_str().unwrap().to_owned();
+        for _ in 0..100 {
+            if marker.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(marker.exists(), "generator never started");
+        let (_, j) = call(&router, "GET", &format!("/api/v1/jobs/{job}"), None).await;
+        assert_eq!(j["state"], "generating");
+        // Crash: abort everything without any graceful shutdown.
+        worker.abort();
+        let _ = worker.await;
+        app.state.store.close().await;
+    }
+
+    // "Restart": a brand-new process-equivalent on the same data directory.
+    let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+    let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+    let (_, before) = call(&router, "GET", &format!("/api/v1/jobs/{job}"), None).await;
+    assert_eq!(
+        before["state"], "generating",
+        "state is durable across restarts"
+    );
+    assert_eq!(
+        before["completed_stages"],
+        json!(["extracting"]),
+        "checkpoint is durable across restarts"
+    );
+    let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let _worker = tokio::spawn(app.worker.run(stop_rx));
+    let done = wait_for_state(&router, &job, "completed").await;
+    assert_eq!(
+        done["attempt"], 2,
+        "the interrupted run counts as an attempt"
+    );
+    let _ = Arc::new(0); // keep Arc import used on all cfgs
+}
+
+#[tokio::test]
+async fn api_requires_token_when_configured_and_validates_input() {
+    let abs = mock_abs().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::env::set_var("VOXLOOM_E2E_API_TOKEN", "api-secret");
+    let toml = format!(
+        "[auth]\ntoken = {{ env = \"VOXLOOM_E2E_API_TOKEN\" }}\n{}",
+        config_toml(dir.path(), &abs.uri(), "")
+    );
+    std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
+    let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+    let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+
+    assert_eq!(
+        call(&router, "GET", "/api/v1/jobs", None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let bad = Request::get("/api/v1/jobs")
+        .header("authorization", "Bearer wrong")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(bad).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let good = Request::get("/api/v1/jobs")
+        .header("authorization", "Bearer api-secret")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(good).await.unwrap().status(),
+        StatusCode::OK
+    );
+    // Health stays open for probes.
+    assert_eq!(
+        call(&router, "GET", "/api/v1/health/live", None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&router, "GET", "/api/v1/health/ready", None).await.0,
+        StatusCode::OK
+    );
+
+    let auth = |m: &str, u: &str, b: Option<Value>| {
+        let mut r = Request::builder()
+            .method(m)
+            .uri(u)
+            .header("authorization", "Bearer api-secret");
+        if b.is_some() {
+            r = r.header("content-type", "application/json");
+        }
+        let r = r
+            .body(b.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        router.clone().oneshot(r)
+    };
+    assert_eq!(
+        auth("GET", "/api/v1/jobs/not-a-uuid", None)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        auth(
+            "POST",
+            "/api/v1/books/00000000-0000-0000-0000-000000000000/audiobook",
+            None
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    // Profiles may only reference configured providers, never URLs.
+    let put = |tts: &str| json!({"kind":"podcast","name":"P","language":"en","tts_provider":tts,"speakers":[{"name":"A","voice":"v"},{"name":"B","voice":"w"}]});
+    assert_eq!(
+        auth(
+            "PUT",
+            "/api/v1/profiles/mine",
+            Some(put("http://169.254.169.254/"))
+        )
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        auth("PUT", "/api/v1/profiles/mine", Some(put("local-tts")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    // Unknown JSON fields are rejected rather than silently ignored.
+    let r = auth(
+        "PUT",
+        "/api/v1/profiles/x",
+        Some(json!({"kind":"audiobook","name":"x","language":"en","endpoint":"http://x"})),
+    )
+    .await
+    .unwrap();
+    assert!(r.status().is_client_error());
+}
