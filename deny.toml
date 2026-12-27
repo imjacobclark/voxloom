@@ -1,0 +1,41 @@
+# cargo-deny: licence allow-list, advisories, banned/duplicate crates, sources.
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+  # Bundled-SQLite advisory; Voxloom links the system SQLite. See docs/security/dependency-exceptions.md.
+  { id = "RUSTSEC-2026-0459", reason = "sqlx built with sqlite-unbundled; system SQLite is used and version-checked at startup" },
+  # Unmaintained, no vulnerability. Exit: migrate to time/jiff.
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice only; migration tracked" },
+]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+allow = [
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Unicode-3.0",
+  "Zlib",
+  "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+  # TLS is rustls-only; native OpenSSL linkage is avoided to keep the Nix build hermetic.
+  { crate = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

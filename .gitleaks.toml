@@ -1,0 +1,37 @@
+title = "voxloom gitleaks configuration"
+
+[extend]
+useDefault = true
+
+# Synthetic values used in tests and docs. Anything real must never be allow-listed here.
+[allowlist]
+description = "synthetic test and documentation values"
+regexes = [
+  '''e2e-token''',
+  '''api-secret''',
+  '''bok_testkey''',
+  '''test-token''',
+  '''supersecret''',
+  '''hunter2''',
+]
+paths = [
+  '''^Cargo\.lock$''',
+]
+
+# Defence in depth for the "no private infrastructure" rule: flag personal-looking paths and RFC1918 addresses.
+[[rules]]
+id = "voxloom-private-home-path"
+description = "Absolute home-directory path (private filesystem layout)"
+regex = '''/(Users|home)/[a-z][a-z0-9._-]{2,}/'''
+[rules.allowlist]
+regexes = ['''/home/voxloom/''', '''/home/runner/''']
+
+[[rules]]
+id = "voxloom-rfc1918-address"
+description = "Private-network IPv4 address (use 192.0.2.0/24 or example domains)"
+regex = '''\b(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b'''
+
+[[rules]]
+id = "voxloom-tailnet-name"
+description = "Tailscale tailnet hostname"
+regex = '''[a-z0-9-]+\.ts\.net'''

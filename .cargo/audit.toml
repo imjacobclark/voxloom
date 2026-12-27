@@ -1,0 +1,10 @@
+# cargo-audit policy. Every ignore needs a reason and an exit condition (see docs/security/dependency-exceptions.md).
+[advisories]
+ignore = [
+  # libsqlite3-sys 0.30.x is pinned by sqlx 0.9. The advisory concerns the *bundled* C SQLite; Voxloom
+  # builds sqlx with `sqlite-unbundled` and links the system SQLite, and warns at runtime if it is < 3.54.0.
+  # Exit: sqlx adopts libsqlite3-sys >= 0.39.
+  "RUSTSEC-2026-0459",
+  # chrono is flagged unmaintained (no vulnerability). Exit: migrate to `time`/`jiff` (tracked in docs).
+  "RUSTSEC-2026-0543",
+]

@@ -1,0 +1,14 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+/result
+/result-*
+.env
+.env.*
+*.local.toml
+/local/
+.DS_Store
+.vscode/
+.idea/
+config/local/
