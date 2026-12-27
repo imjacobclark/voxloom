@@ -1,0 +1,409 @@
+//! Adapter contract tests against mocked upstream HTTP APIs and the real filesystem.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::Path;
+
+use chrono::Utc;
+use voxloom_adapters::audiobookshelf::{AbsTarget, AudiobookshelfPublisher};
+use voxloom_adapters::folder_source::FolderSource;
+use voxloom_adapters::secret::Secret;
+use voxloom_core::domain::catalogue::{Book, BookId, ExternalId, SourceName, Title};
+use voxloom_core::domain::configuration::{Profile, ProfileId, ProfileKind};
+use voxloom_core::domain::workflow::{Checkpoint, IdempotencyKey, Job, JobKind};
+use voxloom_core::ports::{BookSource, MediaPublisher, StageContext};
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn fixtures() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/books")
+}
+
+fn profile(kind: ProfileKind) -> Profile {
+    Profile {
+        id: ProfileId::new("default").unwrap(),
+        kind,
+        name: "Default".into(),
+        language: "en".into(),
+        tts_provider: None,
+        tts_voice: None,
+        llm_provider: None,
+        llm_model: None,
+        speakers: vec![],
+    }
+}
+
+fn book() -> Book {
+    Book {
+        id: BookId::new(),
+        source: SourceName::new("test").unwrap(),
+        external_id: ExternalId::new("x").unwrap(),
+        title: Title::new("The Synthetic Tale").unwrap(),
+        authors: vec!["Example Person".into()],
+        language: None,
+        content_hash: None,
+        file_ref: None,
+        discovered_at: Utc::now(),
+    }
+}
+
+#[tokio::test]
+async fn folder_source_discovers_fixtures_and_fetches_safely() {
+    let src = FolderSource::new("fixtures", fixtures(), 10 * 1024 * 1024);
+    let found = src.discover().await.unwrap();
+    assert_eq!(found.len(), 1);
+    let d = &found[0];
+    assert_eq!(d.title.as_str(), "the synthetic tale");
+    assert!(d.content_hash.is_some());
+
+    let mut b = book();
+    b.file_ref = d.file_ref.clone();
+    b.content_hash = d.content_hash.clone();
+    let dest = tempfile::tempdir().unwrap();
+    let name = src.fetch(&b, dest.path()).await.unwrap();
+    assert_eq!(
+        name, "input.txt",
+        "file name in the work dir never derives from the source name"
+    );
+    assert!(dest.path().join(&name).exists());
+
+    // Traversal attempts are rejected.
+    for evil in ["../../Cargo.toml", "/etc/passwd", "books/../../../x"] {
+        b.file_ref = Some(evil.into());
+        assert!(
+            src.fetch(&b, dest.path()).await.is_err(),
+            "{evil} must be rejected"
+        );
+    }
+    // Hash mismatch is detected.
+    b.file_ref = d.file_ref.clone();
+    b.content_hash =
+        Some(voxloom_core::domain::catalogue::ContentHash::new(&"0".repeat(64)).unwrap());
+    assert!(src.fetch(&b, dest.path()).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn folder_source_ignores_symlinks() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("real.txt"), "hello").unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", root.path().join("link.txt")).unwrap();
+    let src = FolderSource::new("t", root.path(), 1024);
+    let found = src.discover().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].external_id.as_str(), "real.txt");
+}
+
+fn publisher(server: &MockServer, work: &Path) -> AudiobookshelfPublisher {
+    let t = |l: &str| AbsTarget {
+        library_id: l.into(),
+        folder_id: format!("{l}-folder"),
+    };
+    AudiobookshelfPublisher::new(
+        url::Url::parse(&server.uri()).unwrap(),
+        Secret::new("test-token"),
+        t("lib-books"),
+        t("lib-pods"),
+        work.to_path_buf(),
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn audiobookshelf_upload_contract() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .and(header("authorization", "Bearer test-token"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/libraries/lib-books/scan"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/libraries/lib-books/search"))
+        .and(query_param("q", "The Synthetic Tale"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"book":[{"libraryItem":{"id":"li_123"}}],"podcast":[]}),
+        ))
+        .mount(&server)
+        .await;
+
+    let work = tempfile::tempdir().unwrap();
+    let b = book();
+    let job = Job::new(
+        JobKind::Audiobook,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let out = work.path().join(job.id.to_string()).join("output");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("book.m4b"), b"not really audio").unwrap();
+    std::fs::write(out.join("notes.sh"), b"#!/bin/sh\nrm -rf /").unwrap(); // must never be uploaded
+    let mut cp = Checkpoint::default();
+    cp.set("output_dir", "output");
+    let p = profile(ProfileKind::Audiobook);
+    let published = publisher(&server, work.path())
+        .publish(StageContext {
+            job: &job,
+            book: &b,
+            profile: &p,
+            checkpoint: &mut cp,
+        })
+        .await
+        .unwrap();
+    assert_eq!(published.target_item_id.as_deref(), Some("li_123"));
+    assert!(published.url.unwrap().ends_with("/item/li_123"));
+
+    let upload = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/upload")
+        .unwrap();
+    let body = String::from_utf8_lossy(&upload.body);
+    assert!(body.contains("name=\"library\"") && body.contains("lib-books"));
+    assert!(body.contains("book.m4b"));
+    assert!(
+        !body.contains("notes.sh"),
+        "non-media files are not uploaded"
+    );
+}
+
+#[tokio::test]
+async fn audiobookshelf_error_mapping() {
+    for (status, retryable) in [(401u16, false), (413, false), (500, true), (503, true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/upload"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let work = tempfile::tempdir().unwrap();
+        let b = book();
+        let job = Job::new(
+            JobKind::Podcast,
+            b.id,
+            ProfileId::new("default").unwrap(),
+            IdempotencyKey::new("k").unwrap(),
+            3,
+            Utc::now(),
+        );
+        let out = work.path().join(job.id.to_string()).join("output");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("ep.mp3"), b"x").unwrap();
+        let mut cp = Checkpoint::default();
+        let p = profile(ProfileKind::Podcast);
+        let err = publisher(&server, work.path())
+            .publish(StageContext {
+                job: &job,
+                book: &b,
+                profile: &p,
+                checkpoint: &mut cp,
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(err.retryable, retryable, "status {status}");
+    }
+}
+
+#[tokio::test]
+async fn audiobookshelf_conflict_is_treated_as_already_published() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(ResponseTemplate::new(409))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex_scan())
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let b = book();
+    let job = Job::new(
+        JobKind::Audiobook,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let out = work.path().join(job.id.to_string()).join("output");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("a.m4b"), b"x").unwrap();
+    let mut cp = Checkpoint::default();
+    let p = profile(ProfileKind::Audiobook);
+    assert!(publisher(&server, work.path())
+        .publish(StageContext {
+            job: &job,
+            book: &b,
+            profile: &p,
+            checkpoint: &mut cp
+        })
+        .await
+        .is_ok());
+}
+
+fn path_regex_scan() -> wiremock::matchers::PathRegexMatcher {
+    wiremock::matchers::path_regex(r"^/api/libraries/[^/]+/scan$")
+}
+
+#[tokio::test]
+async fn provider_probes_report_status_without_leaking_tokens() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("authorization", "Bearer k"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let base = url::Url::parse(&server.uri()).unwrap();
+    let ok = voxloom_adapters::ollama::probe("ollama", &base, Some(Secret::new("k")))
+        .unwrap()
+        .check()
+        .await;
+    assert!(ok.ok, "{ok:?}");
+    let bad = voxloom_adapters::ollama::probe("ollama", &base, None)
+        .unwrap()
+        .check()
+        .await;
+    assert!(!bad.ok);
+
+    let dead = url::Url::parse("http://127.0.0.1:9").unwrap();
+    let r = voxloom_adapters::tts::probe("tts", &dead, Some(Secret::new("supersecret")))
+        .unwrap()
+        .check()
+        .await;
+    assert!(!r.ok && !r.detail.contains("supersecret"));
+}
+
+#[tokio::test]
+async fn redirects_are_not_followed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/ping"))
+        .respond_with(
+            ResponseTemplate::new(302).insert_header("location", "http://127.0.0.1:1/internal"),
+        )
+        .mount(&server)
+        .await;
+    let base = url::Url::parse(&server.uri()).unwrap();
+    let r = AudiobookshelfPublisher::probe(&base, None)
+        .unwrap()
+        .check()
+        .await;
+    assert!(!r.ok);
+    assert_eq!(r.detail, "HTTP 302");
+}
+
+// ---- BookOrbit (shapes follow BookOrbit's published `BooksPage`/`BookCard` types; data is synthetic) ----
+
+use voxloom_adapters::bookorbit::BookOrbitSource;
+use wiremock::matchers::body_partial_json;
+
+fn orbit(server: &MockServer, max: u64) -> BookOrbitSource {
+    BookOrbitSource::new(
+        "bookorbit",
+        url::Url::parse(&server.uri()).unwrap(),
+        Secret::new("bok_testkey"),
+        vec![7],
+        true,
+        max,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn bookorbit_discovery_pages_filters_and_authenticates() {
+    let server = MockServer::start().await;
+    let card = |id: u64, files: serde_json::Value| {
+        serde_json::json!({
+            "id": id, "title": format!("Synthetic {id}"), "authors": ["Example Person"], "language": "en", "files": files, "extra": "ignored"
+        })
+    };
+    Mock::given(method("POST")).and(path("/api/v1/libraries/7/books")).and(header("authorization", "Bearer bok_testkey"))
+        .and(body_partial_json(serde_json::json!({"pagination": {"page": 0}})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                card(1, serde_json::json!([{"id": 11, "format": "epub", "role": "primary", "sizeBytes": 10}])),
+                card(2, serde_json::json!([{"id": 21, "format": "epub"}, {"id": 22, "format": "m4b"}])), // already has an audiobook
+                card(3, serde_json::json!([{"id": 31, "format": "cbz"}])), // not an ebook we can narrate
+            ],
+            "total": 3, "page": 0, "size": 100
+        })))
+        .expect(1).mount(&server).await;
+    let found = orbit(&server, 1 << 20).discover().await.unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].external_id.as_str(), "7:1");
+    assert_eq!(found[0].file_ref.as_deref(), Some("1:11"));
+    assert_eq!(found[0].authors, vec!["Example Person"]);
+}
+
+#[tokio::test]
+async fn bookorbit_fetch_streams_with_limits_and_validates_refs() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/books/files/11/download"))
+        .and(header("authorization", "Bearer bok_testkey"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "content-disposition",
+                    "attachment; filename=\"../../evil.epub\"",
+                )
+                .set_body_bytes(vec![b'x'; 2048]),
+        )
+        .mount(&server)
+        .await;
+    let dest = tempfile::tempdir().unwrap();
+    let mut b = book();
+    b.file_ref = Some("1:11".into());
+    let name = orbit(&server, 1 << 20)
+        .fetch(&b, dest.path())
+        .await
+        .unwrap();
+    assert_eq!(name, "input.epub");
+    assert_eq!(
+        std::fs::metadata(dest.path().join(&name)).unwrap().len(),
+        2048
+    );
+
+    assert!(
+        orbit(&server, 1024).fetch(&b, dest.path()).await.is_err(),
+        "size cap enforced"
+    );
+    for bad in ["1:../../etc/passwd", "1:", "nonsense", "1:11/../x"] {
+        b.file_ref = Some(bad.into());
+        assert!(
+            orbit(&server, 1 << 20)
+                .fetch(&b, dest.path())
+                .await
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bookorbit_error_mapping() {
+    for (status, retryable) in [(401u16, false), (403, false), (429, true), (502, true)] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let err = orbit(&server, 1024).discover().await.err().unwrap();
+        assert_eq!(err.retryable, retryable, "{status}");
+    }
+}

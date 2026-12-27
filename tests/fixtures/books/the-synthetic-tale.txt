@@ -1,0 +1,8 @@
+Chapter 1. The Loom
+
+This is a synthetic fixture used by Voxloom's automated tests. It is not a real book.
+A weaver named Example Person sat at a loom beside example.invalid and counted threads.
+
+Chapter 2. The Voice
+
+The threads became words, and the words became a voice that read the tale aloud.

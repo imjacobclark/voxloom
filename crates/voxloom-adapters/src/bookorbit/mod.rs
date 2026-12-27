@@ -1,0 +1,279 @@
+//! BookOrbit (<https://github.com/bookorbit/bookorbit>) as a [`BookSource`].
+//!
+//! BookOrbit is AGPL-3.0 licensed. Voxloom only talks to it over its public HTTP API and neither
+//! links against nor copies any of its code.
+//!
+//! Documented surface used (BookOrbit `docs/API_KEYS.md` and `packages/types`):
+//! * Auth: an API key (`bok_...`) as `Authorization: Bearer`. Read-only keys limited to chosen
+//!   libraries are sufficient and recommended.
+//! * `POST /api/v1/libraries/{id}/books` — paged book query; body `{sort, pagination:{page(0-based),size<=200}}`,
+//!   response `{items: BookCard[], total, page, size}`. Permitted for read-only keys.
+//! * `GET /api/v1/books/files/{fileId}/download` — the ebook file (needs the download permission).
+//! * `GET /api/v1/auth/me` — credential check, used as the health probe.
+//!
+//! There is **no webhook** mechanism, so new books are detected by polling. Writing generated
+//! media back into BookOrbit (`POST /api/v1/books/{id}/files`) is deliberately not used because its
+//! multipart contract is not pinned; the link to the Audiobookshelf item is recorded by Voxloom instead.
+//! Re-validate against the target server's `/api/docs-json` before relying on new fields.
+
+use std::path::Path;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::Client;
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::AsyncWriteExt;
+use url::Url;
+use voxloom_core::domain::catalogue::{Book, DiscoveredBook, ExternalId, Title};
+use voxloom_core::errors::StageError;
+use voxloom_core::ports::{BookSource, ProviderProbe};
+
+use crate::folder_source::EBOOK_EXTENSIONS;
+use crate::http::{client, HttpProbe};
+use crate::secret::Secret;
+use crate::url_guard::join;
+
+const PAGE_SIZE: u32 = 100;
+const MAX_PAGES: u32 = 2_000;
+const AUDIO_FORMATS: [&str; 7] = ["m4b", "m4a", "mp3", "opus", "ogg", "flac", "wav"];
+
+#[derive(Debug, Deserialize)]
+struct BooksPage {
+    #[serde(default)]
+    items: Vec<BookCard>,
+    #[serde(default)]
+    total: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct BookCard {
+    id: u64,
+    title: Option<String>,
+    #[serde(default)]
+    authors: Vec<String>,
+    language: Option<String>,
+    #[serde(default)]
+    files: Vec<FileRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileRef {
+    id: u64,
+    format: Option<String>,
+}
+
+pub struct BookOrbitSource {
+    name: String,
+    base: Url,
+    key: Secret,
+    library_ids: Vec<u64>,
+    skip_if_audiobook: bool,
+    max_bytes: u64,
+    http: Client,
+}
+
+impl BookOrbitSource {
+    pub fn new(
+        name: impl Into<String>,
+        base: Url,
+        key: Secret,
+        library_ids: Vec<u64>,
+        skip_if_audiobook: bool,
+        max_bytes: u64,
+    ) -> reqwest::Result<Self> {
+        Ok(Self {
+            name: name.into(),
+            base,
+            key,
+            library_ids,
+            skip_if_audiobook,
+            max_bytes,
+            http: client(Duration::from_secs(300))?,
+        })
+    }
+
+    pub fn probe(base: &Url, key: Secret) -> reqwest::Result<Box<dyn ProviderProbe>> {
+        Ok(Box::new(HttpProbe::new(
+            "bookorbit",
+            join(base, "/api/v1/auth/me"),
+            Some(key),
+        )?))
+    }
+
+    fn pick_ebook(card: &BookCard, skip_if_audiobook: bool) -> Option<&FileRef> {
+        let fmt = |f: &FileRef| f.format.as_deref().map(str::to_ascii_lowercase);
+        if skip_if_audiobook
+            && card
+                .files
+                .iter()
+                .any(|f| fmt(f).is_some_and(|x| AUDIO_FORMATS.contains(&x.as_str())))
+        {
+            return None;
+        }
+        card.files
+            .iter()
+            .find(|f| fmt(f).is_some_and(|x| EBOOK_EXTENSIONS.contains(&x.as_str())))
+    }
+}
+
+fn http_err(e: reqwest::Error) -> StageError {
+    StageError::retryable(format!(
+        "bookorbit request failed: {}",
+        if e.is_timeout() {
+            "timeout"
+        } else if e.is_connect() {
+            "connection error"
+        } else {
+            "request error"
+        }
+    ))
+}
+
+fn status_err(s: reqwest::StatusCode) -> StageError {
+    match s.as_u16() {
+        401 => StageError::permanent("bookorbit rejected the API key (expired or revoked?)"),
+        403 => {
+            StageError::permanent("bookorbit API key lacks a required permission or library access")
+        }
+        404 => StageError::permanent("bookorbit resource not found"),
+        429 => StageError::retryable("bookorbit rate limited the request"),
+        c => StageError::retryable(format!("bookorbit returned HTTP {c}")),
+    }
+}
+
+#[async_trait]
+impl BookSource for BookOrbitSource {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn discover(&self) -> Result<Vec<DiscoveredBook>, StageError> {
+        let mut out = Vec::new();
+        for lib in &self.library_ids {
+            let url = join(&self.base, &format!("/api/v1/libraries/{lib}/books"));
+            let mut seen = 0u64;
+            for page in 0..MAX_PAGES {
+                let body = json!({
+                    "sort": [{"field": "addedAt", "dir": "desc"}],
+                    "pagination": {"page": page, "size": PAGE_SIZE},
+                });
+                let resp = self
+                    .http
+                    .post(url.clone())
+                    .bearer_auth(self.key.expose())
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(http_err)?;
+                if !resp.status().is_success() {
+                    return Err(status_err(resp.status()));
+                }
+                let parsed: BooksPage = resp
+                    .json()
+                    .await
+                    .map_err(|_| StageError::permanent("unexpected bookorbit response shape"))?;
+                let n = parsed.items.len() as u64;
+                for card in &parsed.items {
+                    let Some(file) = Self::pick_ebook(card, self.skip_if_audiobook) else {
+                        continue;
+                    };
+                    let title = card
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| format!("Untitled {}", card.id));
+                    let (Ok(external_id), Ok(title)) = (
+                        ExternalId::new(&format!("{lib}:{}", card.id)),
+                        Title::new(&title),
+                    ) else {
+                        continue;
+                    };
+                    out.push(DiscoveredBook {
+                        external_id,
+                        title,
+                        authors: card.authors.iter().take(16).cloned().collect(),
+                        language: card.language.clone().filter(|l| l.len() <= 16),
+                        content_hash: None,
+                        file_ref: Some(format!("{}:{}", card.id, file.id)),
+                    });
+                }
+                seen += n;
+                if n < PAGE_SIZE as u64 || seen >= parsed.total {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch(&self, book: &Book, dest_dir: &Path) -> Result<String, StageError> {
+        let file_ref = book
+            .file_ref
+            .as_deref()
+            .ok_or_else(|| StageError::permanent("book has no file reference"))?;
+        // `<bookId>:<fileId>`; only digits are accepted so nothing attacker-controlled reaches the URL path.
+        let file_id = file_ref
+            .split_once(':')
+            .map(|(_, f)| f)
+            .filter(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or_else(|| StageError::permanent("malformed file reference"))?;
+        let url = join(
+            &self.base,
+            &format!("/api/v1/books/files/{file_id}/download"),
+        );
+        let mut resp = self
+            .http
+            .get(url)
+            .bearer_auth(self.key.expose())
+            .send()
+            .await
+            .map_err(http_err)?;
+        if !resp.status().is_success() {
+            return Err(status_err(resp.status()));
+        }
+        if resp.content_length().is_some_and(|l| l > self.max_bytes) {
+            return Err(StageError::permanent(
+                "ebook exceeds the configured size limit",
+            ));
+        }
+        // Format comes from our own catalogue discovery, not from the response; re-derive a safe extension.
+        let ext = resp
+            .headers()
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit('.').next())
+            .map(|e| {
+                e.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_ascii_lowercase()
+            })
+            .filter(|e| EBOOK_EXTENSIONS.contains(&e.as_str()))
+            .unwrap_or_else(|| "epub".to_owned());
+        let name = format!("input.{ext}");
+        let tmp = dest_dir.join(format!("{name}.part"));
+        let mut f = tokio::fs::File::create(&tmp)
+            .await
+            .map_err(|e| StageError::retryable(e.to_string()))?;
+        let mut total = 0u64;
+        while let Some(chunk) = resp.chunk().await.map_err(http_err)? {
+            total += chunk.len() as u64;
+            if total > self.max_bytes {
+                drop(f);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(StageError::permanent(
+                    "ebook exceeds the configured size limit",
+                ));
+            }
+            f.write_all(&chunk)
+                .await
+                .map_err(|e| StageError::retryable(e.to_string()))?;
+        }
+        f.flush()
+            .await
+            .map_err(|e| StageError::retryable(e.to_string()))?;
+        drop(f);
+        tokio::fs::rename(&tmp, dest_dir.join(&name))
+            .await
+            .map_err(|e| StageError::retryable(e.to_string()))?;
+        Ok(name)
+    }
+}
