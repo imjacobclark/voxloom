@@ -31,7 +31,9 @@ jobs:
           gh release download v1.37.0 -R thoughtworks/talisman -p talisman_linux_amd64 -p checksums
           grep ' talisman_linux_amd64$' checksums | sha256sum -c -
           chmod +x talisman_linux_amd64
-          ./talisman_linux_amd64 --scan --ignoreHistory=false
+          # Talisman scans the current tree (honouring .talismanrc); full-history scanning is gitleaks' job above,
+          # because Talisman's history mode cannot honour lockfile ignores.
+          ./talisman_linux_amd64 --scan --ignoreHistory
   dependencies:
     name: cargo-audit, cargo-deny, osv-scanner
     runs-on: ubuntu-latest
