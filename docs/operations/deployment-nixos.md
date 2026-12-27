@@ -1,7 +1,7 @@
 # Deploying on NixOS
 
-> The package builds and the module evaluates (`nix flake check`, `nix build`, run in Docker on aarch64-linux). The VM test
-> is evaluated but has not been run. Treat any failure as a bug. A step-by-step quick start is in the [README](../../README.md#quick-start-nixos).
+> The package builds and the module evaluates (`nix flake check`, `nix build`, run in Docker on aarch64-linux). The NixOS VM test
+> runs in CI (GitHub Actions, x86_64) and passes. Treat any failure as a bug. A step-by-step quick start is in the [README](../../README.md#quick-start-nixos).
 
 Add the flake and enable the module (all values are placeholders):
 
