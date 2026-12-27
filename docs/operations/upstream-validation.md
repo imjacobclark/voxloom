@@ -15,8 +15,10 @@ If a contract differs, update the adapter **and** its contract test together; ne
 
 | Upstream | State |
 | --- | --- |
-| Audiobookshelf | Verified from source: multipart upload (409 on conflict, 403 without upload permission), `/ping`, library search. The library **scan needs an admin token**; uploads need the upload permission. |
+| Audiobookshelf | **Exercised against a real server** (current `ghcr.io/advplyr/audiobookshelf`, Docker): upload, 409-on-repeat idempotency, search and item link all work via `live_audiobookshelf_publish` (set `VOXLOOM_LIVE_ABS_*`; skipped otherwise). That run found that items are indexed asynchronously, so the publisher now polls. Also verified from source: multipart upload (409 on conflict, 403 without upload permission), `/ping`, library search. The library **scan needs an admin token**; uploads need the upload permission. |
 | BookOrbit | Verified from its API: bearer `bok_` tokens, paged `POST /libraries/{id}/books`, file download, `/auth/me`. No webhooks, so Voxloom polls. Upload back to BookOrbit is unverified and unused. |
 | Open Notebook | Verified from source (above). Exercised against wiremock only, not a live instance. |
 | ebook2audiobook | Flags verified from its README (`--headless --ebook --language <ISO-639-3> --output_dir --output_format`). Not run end to end in CI (needs GBs of models). |
 | podcast-creator | Python library; `tools/podcast-creator/voxloom_podcast_creator.py` wraps `create_podcast` (signature verified from source). Not run against the real library in CI. |
+
+Also exercised for real: `scripts/fetch-models.sh` downloaded `hexgrad/Kokoro-82M` from Hugging Face, and `hf download --dry-run` resolved `fishaudio/s2-pro` (about 9 GB, not downloaded). A real Kokoro-FastAPI CPU server synthesised speech, and podcast-creator 0.13.1 installs and loads the wrapper (it needs the `langchain_ollama` extra for Ollama). A full LLM podcast run was not completed on the development machine, and the ebook2audiobook image did not fit on its Docker disk, so neither is claimed as verified.

@@ -11,7 +11,7 @@ per input, and leaves `episode.mp3` (or `episode-NNN.mp3` for a series) in --out
 Models, TTS providers and speakers come from podcast-creator's own configuration (episode/speaker profiles,
 environment variables for Ollama, OpenAI-compatible endpoints, TTS engines). Nothing secret is read from argv.
 
-Install: `pip install podcast-creator` (see its README for provider extras).
+Install: `pip install podcast-creator` plus the provider extra you use (for example `langchain_ollama` for Ollama).
 """
 from __future__ import annotations
 

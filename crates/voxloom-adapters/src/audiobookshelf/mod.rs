@@ -246,10 +246,20 @@ impl MediaPublisher for AudiobookshelfPublisher {
             .bearer_auth(self.token.expose())
             .send()
             .await;
-        let item_id = self
-            .find_item(&target.library_id, &title)
-            .await
-            .unwrap_or(None);
+        // Audiobookshelf indexes the upload asynchronously (observed against a real server), so poll briefly.
+        let mut item_id = None;
+        for attempt in 0..10 {
+            item_id = self
+                .find_item(&target.library_id, &title)
+                .await
+                .unwrap_or(None);
+            if item_id.is_some() {
+                break;
+            }
+            if attempt < 9 {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
         let base = self.public_base.as_ref().unwrap_or(&self.base);
         let url = item_id
             .as_ref()

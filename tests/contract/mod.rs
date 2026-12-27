@@ -679,3 +679,65 @@ async fn open_notebook_series_makes_one_episode_per_chapter_and_maps_errors() {
         .unwrap();
     assert!(!e.retryable);
 }
+
+/// Live test against a real Audiobookshelf. Skipped unless `VOXLOOM_LIVE_ABS_URL` is set.
+/// Needs `VOXLOOM_LIVE_ABS_TOKEN_FILE`, `VOXLOOM_LIVE_ABS_AUDIO` (an audio file to upload) and
+/// `VOXLOOM_LIVE_ABS_BOOKS` / `VOXLOOM_LIVE_ABS_PODS` as `library-id:folder-id`.
+#[tokio::test]
+async fn live_audiobookshelf_publish() {
+    let Ok(base) = std::env::var("VOXLOOM_LIVE_ABS_URL") else {
+        eprintln!("skipped: VOXLOOM_LIVE_ABS_URL not set");
+        return;
+    };
+    let env = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} must be set"));
+    let token = std::fs::read_to_string(env("VOXLOOM_LIVE_ABS_TOKEN_FILE")).unwrap();
+    let target = |k: &str| {
+        let v = env(k);
+        let (l, f) = v.split_once(':').unwrap();
+        AbsTarget {
+            library_id: l.into(),
+            folder_id: f.into(),
+        }
+    };
+    let work = tempfile::tempdir().unwrap();
+    let publisher = AudiobookshelfPublisher::new(
+        url::Url::parse(&base).unwrap(),
+        Secret::new(token.trim()),
+        target("VOXLOOM_LIVE_ABS_BOOKS"),
+        target("VOXLOOM_LIVE_ABS_PODS"),
+        work.path().to_path_buf(),
+        None,
+    )
+    .unwrap();
+    let b = book();
+    let job = Job::new(
+        JobKind::Audiobook,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("live").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let out = work.path().join(job.id.to_string()).join("output");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::copy(env("VOXLOOM_LIVE_ABS_AUDIO"), out.join("book.m4b")).unwrap();
+    let p = profile(ProfileKind::Audiobook);
+    for round in 0..2 {
+        let mut cp = Checkpoint::default();
+        cp.set("output_dir", "output");
+        let published = publisher
+            .publish(StageContext {
+                job: &job,
+                book: &b,
+                profile: &p,
+                checkpoint: &mut cp,
+            })
+            .await
+            .unwrap_or_else(|e| panic!("publish round {round}: {e:?}"));
+        assert!(
+            published.target_item_id.is_some(),
+            "round {round}: item id resolved"
+        );
+        eprintln!("round {round}: {:?}", published.url);
+    }
+}
