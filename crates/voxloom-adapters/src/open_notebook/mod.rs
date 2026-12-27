@@ -3,7 +3,7 @@
 //! Contract used, read from Open Notebook's source (`api/routers/podcasts.py`, `api/podcast_service.py`,
 //! `commands/podcast_commands.py`, `api/auth.py`):
 //! * Auth: `Authorization: Bearer <OPEN_NOTEBOOK_PASSWORD>` when the server has a password set.
-//! * `POST /api/podcasts/generate` `{episode_profile, speaker_profile?, episode_name, content, briefing_suffix?}`
+//! * `POST /api/podcasts/generate` `{episode_profile, speaker_profile, episode_name, content, briefing_suffix?}`
 //!   → `{job_id, status}`.
 //! * `GET  /api/podcasts/jobs/{job_id}` → `{status, result:{success, episode_id, error_message}, error_message}`.
 //! * `GET  /api/podcasts/episodes` → `[{id, name, audio_file, job_status, error_message}]`.

@@ -421,7 +421,7 @@ fn on_gen(server: &MockServer, work: &Path, series: bool) -> OpenNotebookGenerat
             base: url::Url::parse(&server.uri()).unwrap(),
             key: Some(Secret::new("on-password")),
             episode_profile: "tech_discussion".into(),
-            speaker_profile: Some("two_hosts".into()),
+            speaker_profile: "two_hosts".into(),
             series,
             poll_interval: std::time::Duration::from_millis(10),
             max_wait: std::time::Duration::from_secs(5),
@@ -740,4 +740,74 @@ async fn live_audiobookshelf_publish() {
         );
         eprintln!("round {round}: {:?}", published.url);
     }
+}
+
+/// Live test against a real Open Notebook (`VOXLOOM_LIVE_ON_URL`, password in `VOXLOOM_LIVE_ON_PASSWORD`).
+/// Without a configured LLM/TTS the episode must fail, and Voxloom must report that as an error rather than
+/// hang or panic. This proves submit, poll and error mapping against the real API; it does not synthesise audio.
+#[tokio::test]
+async fn live_open_notebook_submit_and_failure_mapping() {
+    let Ok(base) = std::env::var("VOXLOOM_LIVE_ON_URL") else {
+        eprintln!("skipped: VOXLOOM_LIVE_ON_URL not set");
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let g = OpenNotebookGenerator::new(
+        OpenNotebookConfig {
+            base: url::Url::parse(&base).unwrap(),
+            key: std::env::var("VOXLOOM_LIVE_ON_PASSWORD")
+                .ok()
+                .map(Secret::new),
+            episode_profile: "tech_discussion".into(),
+            speaker_profile: "tech_experts".into(),
+            series: false,
+            poll_interval: std::time::Duration::from_secs(1),
+            max_wait: std::time::Duration::from_secs(120),
+        },
+        Arc::new(FolderSource::new("fixtures", fixtures(), 1 << 20)),
+        work.path().to_path_buf(),
+        1 << 20,
+        TextExtractor {
+            ebook_convert: None,
+            max_chars: 100_000,
+            max_chapters: 10,
+            timeout_secs: 5,
+        },
+        None,
+    )
+    .unwrap();
+    let h = voxloom_adapters::open_notebook::probe("on", &url::Url::parse(&base).unwrap(), None)
+        .unwrap()
+        .check()
+        .await;
+    assert!(h.ok, "health endpoint: {h:?}");
+    let b = fixture_book().await;
+    let job = Job::new(
+        JobKind::Podcast,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("live-on").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let p = profile(ProfileKind::Podcast);
+    let mut cp = Checkpoint::default();
+    g.extract(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    let err = g
+        .generate(StageContext {
+            job: &job,
+            book: &b,
+            profile: &p,
+            checkpoint: &mut cp,
+        })
+        .await
+        .expect_err("no models are configured, so generation must fail");
+    eprintln!("mapped error: {err:?}");
 }

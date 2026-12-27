@@ -221,8 +221,8 @@ pub struct OpenNotebookSection {
     pub provider: String,
     /// Episode profile configured inside Open Notebook (models, outline, language).
     pub episode_profile: String,
-    /// Speaker profile configured inside Open Notebook (voices); optional if the episode profile names one.
-    pub speaker_profile: Option<String>,
+    /// Speaker profile configured inside Open Notebook (voices). Required by its generate API.
+    pub speaker_profile: String,
     #[serde(default = "default_poll")]
     pub poll_interval_secs: u64,
     #[serde(default = "default_max_wait")]

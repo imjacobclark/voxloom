@@ -27,7 +27,8 @@ pub struct OpenNotebookConfig {
     pub base: Url,
     pub key: Option<Secret>,
     pub episode_profile: String,
-    pub speaker_profile: Option<String>,
+    /// Required by the Open Notebook API (verified against a live server: omitting it is a 422).
+    pub speaker_profile: String,
     /// One episode per chapter instead of one episode for the whole book.
     pub series: bool,
     pub poll_interval: Duration,
@@ -76,6 +77,24 @@ fn net(e: reqwest::Error) -> StageError {
             "request error"
         }
     ))
+}
+
+/// Open Notebook explains 4xx errors in `{"detail": "..."}` (for example a missing TTS model); surface it,
+/// truncated and stripped of control characters, because it tells the operator what to configure.
+fn with_detail(mut e: StageError, body: &str) -> StageError {
+    let detail = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("detail").and_then(|d| d.as_str().map(str::to_owned)))
+        .unwrap_or_default();
+    let clean: String = detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    if !clean.is_empty() {
+        e.message = format!("{}: {clean}", e.message);
+    }
+    e
 }
 
 fn status(s: reqwest::StatusCode) -> StageError {
@@ -166,15 +185,13 @@ impl OpenNotebookGenerator {
                 }
                 Some(_) => {} // in progress (ours, from before a restart, or just submitted): keep waiting
                 None if !submitted => {
-                    let mut body = json!({
+                    let body = json!({
                         "episode_profile": self.cfg.episode_profile,
+                        "speaker_profile": self.cfg.speaker_profile,
                         "episode_name": name,
                         "content": content,
                         "briefing_suffix": GROUNDING,
                     });
-                    if let Some(sp) = &self.cfg.speaker_profile {
-                        body["speaker_profile"] = json!(sp);
-                    }
                     let r = self
                         .req(reqwest::Method::POST, "/api/podcasts/generate")
                         .json(&body)
@@ -182,7 +199,9 @@ impl OpenNotebookGenerator {
                         .await
                         .map_err(net)?;
                     if !r.status().is_success() {
-                        return Err(status(r.status()));
+                        let code = r.status();
+                        let detail = r.text().await.unwrap_or_default();
+                        return Err(with_detail(status(code), &detail));
                     }
                     let job: Submitted = r.json().await.map_err(|_| {
                         StageError::permanent("unexpected open notebook submit response")
