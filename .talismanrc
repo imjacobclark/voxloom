@@ -8,4 +8,9 @@ fileignoreconfig:
     checksum: ""
     ignore_detectors:
       - filecontent
+  # Lockfile of content hashes (nixpkgs revision and narHash), not secrets.
+  - filename: flake.lock
+    checksum: ""
+    ignore_detectors:
+      - filecontent
 version: "1.0"

@@ -27,6 +27,28 @@
       checks = forAll (system: pkgs: {
         package = self.packages.${system}.voxloom;
         module-test = import ./nix/voxloom-nixos/tests/module.nix { inherit pkgs self; };
+        # Evaluation-only: a configuration that enables model fetching with an accepted licence must evaluate.
+        models-eval =
+          let
+            sys = nixpkgs.lib.nixosSystem {
+              inherit system;
+              modules = [
+                self.nixosModules.voxloom
+                {
+                  boot.loader.grub.enable = false;
+                  fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+                  system.stateVersion = "25.05";
+                  services.voxloom = {
+                    enable = true;
+                    settings.source = { kind = "folder"; path = "/srv/ebooks"; };
+                    models.huggingface = [ "fishaudio/s2-pro" ];
+                    models.acceptedLicences = [ "fish-audio-research-license" ];
+                  };
+                }
+              ];
+            };
+          in
+          pkgs.writeText "models-eval" (builtins.unsafeDiscardStringContext sys.config.system.build.toplevel.drvPath);
       });
 
       devShells = forAll (_system: pkgs: {

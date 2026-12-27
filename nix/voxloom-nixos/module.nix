@@ -19,6 +19,19 @@ let
   };
   generated = lib.recursiveUpdate base cfg.settings;
 
+  # Models that Voxloom's stack can fetch on first start. Nothing is redistributed by this repository:
+  # weights are pulled straight from Hugging Face onto the host, and only after the operator has
+  # explicitly accepted the model's licence.
+  knownModels = {
+    "fishaudio/s2-pro" = { licence = "fish-audio-research-license"; url = "https://huggingface.co/fishaudio/s2-pro/blob/main/LICENSE.md"; };
+    "hexgrad/Kokoro-82M" = { licence = "apache-2.0"; url = "https://huggingface.co/hexgrad/Kokoro-82M"; };
+  };
+  modelName = repo: lib.replaceStrings [ "/" ] [ "--" ] repo;
+  fetchScript = repo: ''
+    ${lib.getExe cfg.models.hfPackage} download ${lib.escapeShellArg repo} \
+      --local-dir ${lib.escapeShellArg "${cfg.models.directory}/${modelName repo}"}
+  '';
+
   configFile = tomlFormat.generate "voxloom.toml" generated;
   service = import ./service.nix { inherit lib cfg configFile; };
 in
@@ -144,6 +157,41 @@ in
       tasksMax = lib.mkOption { type = lib.types.nullOr lib.types.int; default = 512; description = "systemd TasksMax."; };
     };
 
+    models = {
+      huggingface = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "fishaudio/s2-pro" ];
+        description = ''
+          Hugging Face repositories to download on first start (and when missing) into `models.directory`.
+          Voxloom never ships weights; they are fetched from Hugging Face by the host. Each model's licence
+          must be listed in `models.acceptedLicences`.
+        '';
+      };
+      acceptedLicences = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "fish-audio-research-license" ];
+        description = ''
+          Licence identifiers you have read and accept for the models above. Fish Audio S2 Pro is under the
+          Fish Audio Research License: free for research and non-commercial use, and commercial use requires a
+          separate licence from Fish Audio (https://fish.audio).
+        '';
+      };
+      directory = lib.mkOption {
+        type = lib.types.path;
+        default = "/var/lib/${cfg.stateDirectoryName}/models";
+        defaultText = lib.literalExpression ''"/var/lib/voxloom/models"'';
+        description = "Where downloaded model files are stored.";
+      };
+      hfPackage = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.python3Packages.huggingface-hub;
+        defaultText = lib.literalExpression "pkgs.python3Packages.huggingface-hub";
+        description = "Package providing the `hf` command-line client.";
+      };
+    };
+
     settings = lib.mkOption {
       type = tomlFormat.type;
       default = { };
@@ -164,7 +212,47 @@ in
 
     networking.firewall.allowedTCPPorts = lib.mkIf cfg.openFirewall [ cfg.port ];
 
-    assertions = [
+    systemd.services.voxloom-models = lib.mkIf (cfg.models.huggingface != [ ]) {
+      description = "Fetch Voxloom models from Hugging Face";
+      wantedBy = [ "multi-user.target" ];
+      before = [ "voxloom.service" ];
+      wants = [ "network-online.target" ];
+      after = [ "network-online.target" ];
+      environment = { HF_HOME = "${cfg.models.directory}/.cache"; HF_HUB_DISABLE_TELEMETRY = "1"; };
+      script = lib.concatMapStrings fetchScript cfg.models.huggingface;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = cfg.user;
+        Group = cfg.group;
+        StateDirectory = cfg.stateDirectoryName;
+        LoadCredential = lib.optional (cfg.credentials ? hf-token) "hf-token:${cfg.credentials.hf-token}";
+        # Optional token for gated repositories; read from the credential, never from the Nix store.
+        Environment = lib.optional (cfg.credentials ? hf-token) "HF_TOKEN_PATH=%d/hf-token";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ReadWritePaths = [ cfg.models.directory ];
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        CapabilityBoundingSet = "";
+        TimeoutStartSec = "6h";
+      };
+    };
+
+    systemd.tmpfiles.rules = lib.mkIf (cfg.models.huggingface != [ ]) [
+      "d ${cfg.models.directory} 0750 ${cfg.user} ${cfg.group} -"
+    ];
+
+    assertions = (map
+      (repo: {
+        assertion = (knownModels ? ${repo}) && lib.elem knownModels.${repo}.licence cfg.models.acceptedLicences;
+        message =
+          if knownModels ? ${repo}
+          then "services.voxloom.models: ${repo} is under `${knownModels.${repo}.licence}` (${knownModels.${repo}.url}). Read it and add \"${knownModels.${repo}.licence}\" to services.voxloom.models.acceptedLicences."
+          else "services.voxloom.models: ${repo} has no recorded licence in this module; add it to knownModels via a pull request after reviewing its licence.";
+      })
+      cfg.models.huggingface) ++ [
       {
         assertion = cfg.listenAddress == "127.0.0.1" || cfg.listenAddress == "::1" || cfg.credentials ? api-token
           || (cfg.settings.auth.allow_unauthenticated_non_loopback or false);
