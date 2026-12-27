@@ -11,5 +11,6 @@ pub mod openrouter;
 pub mod persistence;
 pub mod process;
 pub mod secret;
+pub mod text;
 pub mod tts;
 pub mod url_guard;

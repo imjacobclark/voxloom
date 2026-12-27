@@ -9,9 +9,11 @@ use url::Url;
 use voxloom_adapters::audiobookshelf::{AbsTarget, AudiobookshelfPublisher};
 use voxloom_adapters::bookorbit::BookOrbitSource;
 use voxloom_adapters::folder_source::FolderSource;
+use voxloom_adapters::open_notebook::{OpenNotebookConfig, OpenNotebookGenerator};
 use voxloom_adapters::persistence::SqliteStore;
 use voxloom_adapters::process::{CommandGenerator, CommandSpec};
 use voxloom_adapters::secret::Secret;
+use voxloom_adapters::text::TextExtractor;
 use voxloom_adapters::{ollama, open_notebook, openrouter, tts};
 use voxloom_core::application::{Engine, JobService, SyncService};
 use voxloom_core::domain::catalogue::SourceName;
@@ -180,27 +182,72 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
     SourceName::new(source.name()).map_err(|e| BuildError::from(("source name", e)))?;
 
     // Generators.
-    let mk = |g: &GeneratorConfig, label: &str| -> Arc<dyn voxloom_core::ports::MediaGenerator> {
-        Arc::new(CommandGenerator {
-            label: label.into(),
-            spec: CommandSpec {
-                ..g.command.clone()
-            },
-            source: source.clone(),
-            work_root: work_dir.clone(),
-            max_input_bytes: max_bytes,
-            ffprobe: g.ffprobe.clone(),
-        })
+    let extractor = TextExtractor {
+        ebook_convert: config.extraction.ebook_convert.clone(),
+        max_chars: config.extraction.max_chars,
+        max_chapters: config.extraction.max_chapters,
+        timeout_secs: config.extraction.timeout_secs,
+    };
+    let mk = |g: &GeneratorConfig,
+              label: &str,
+              series: bool|
+     -> Result<Arc<dyn voxloom_core::ports::MediaGenerator>, BuildError> {
+        if let Some(c) = &g.command {
+            return Ok(Arc::new(CommandGenerator {
+                label: label.into(),
+                spec: CommandSpec { ..c.clone() },
+                source: source.clone(),
+                work_root: work_dir.clone(),
+                max_input_bytes: max_bytes,
+                ffprobe: g.ffprobe.clone(),
+                extractor: Some(extractor.clone()),
+            }));
+        }
+        let o = g.open_notebook.as_ref().ok_or_else(|| {
+            BuildError(format!("{label}: no command or open_notebook configured"))
+        })?;
+        let p = config
+            .providers
+            .get(&o.provider)
+            .ok_or_else(|| BuildError(format!("{label}: unknown provider `{}`", o.provider)))?;
+        let key = p
+            .api_key
+            .as_ref()
+            .map(|k| k.resolve())
+            .transpose()
+            .map_err(BuildError)?;
+        Ok(Arc::new(
+            OpenNotebookGenerator::new(
+                OpenNotebookConfig {
+                    base: url(&p.base_url)?,
+                    key,
+                    episode_profile: o.episode_profile.clone(),
+                    speaker_profile: o.speaker_profile.clone(),
+                    series,
+                    poll_interval: Duration::from_secs(o.poll_interval_secs.max(1)),
+                    max_wait: Duration::from_secs(o.max_wait_secs),
+                },
+                source.clone(),
+                work_dir.clone(),
+                max_bytes,
+                extractor.clone(),
+                g.ffprobe.clone(),
+            )
+            .map_err(|e| BuildError::from(("open notebook generator", e)))?,
+        ))
     };
     let mut generators = GeneratorRegistry::new();
     if let Some(g) = &config.generators.audiobook {
-        generators = generators.with(JobKind::Audiobook, mk(g, "audiobook generator"));
+        generators = generators.with(JobKind::Audiobook, mk(g, "audiobook generator", false)?);
     }
     if let Some(g) = &config.generators.podcast {
-        generators = generators.with(JobKind::Podcast, mk(g, "podcast generator"));
+        generators = generators.with(JobKind::Podcast, mk(g, "podcast generator", false)?);
     }
     if let Some(g) = &config.generators.podcast_series {
-        generators = generators.with(JobKind::PodcastSeries, mk(g, "podcast series generator"));
+        generators = generators.with(
+            JobKind::PodcastSeries,
+            mk(g, "podcast series generator", true)?,
+        );
     }
 
     // Publisher.

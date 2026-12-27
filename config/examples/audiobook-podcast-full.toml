@@ -1,0 +1,29 @@
+# Full pipeline: ebook2audiobook for audiobooks, Open Notebook for podcasts, Audiobookshelf for publishing.
+# Secrets are references only; never inline them.
+
+[storage]
+data_dir = "/var/lib/voxloom"
+
+[source]
+kind = "folder"
+path = "/srv/library/ebooks"
+
+[providers.notebook]
+kind = "open_notebook"
+base_url = "http://127.0.0.1:5055"
+api_key = { file = "/run/credentials/voxloom.service/open-notebook-password" }
+
+[extraction]
+max_chars = 600000
+max_chapters = 60
+
+[generators.audiobook.command]
+program = "/opt/ebook2audiobook/ebook2audiobook"
+args = ["--headless", "--ebook", "{input}", "--language", "{language3}",
+        "--output_dir", "{output_dir}", "--output_format", "m4b"]
+timeout_secs = 86400
+
+[generators.podcast.open_notebook]
+provider = "notebook"
+episode_profile = "tech_discussion"
+speaker_profile = "tech_experts"

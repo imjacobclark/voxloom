@@ -407,3 +407,275 @@ async fn bookorbit_error_mapping() {
         assert_eq!(err.retryable, retryable, "{status}");
     }
 }
+
+// ---- Open Notebook (contract read from its source: api/routers/podcasts.py, api/podcast_service.py) ----
+
+use std::sync::Arc;
+use voxloom_adapters::open_notebook::{OpenNotebookConfig, OpenNotebookGenerator};
+use voxloom_adapters::text::TextExtractor;
+use voxloom_core::ports::MediaGenerator;
+
+fn on_gen(server: &MockServer, work: &Path, series: bool) -> OpenNotebookGenerator {
+    OpenNotebookGenerator::new(
+        OpenNotebookConfig {
+            base: url::Url::parse(&server.uri()).unwrap(),
+            key: Some(Secret::new("on-password")),
+            episode_profile: "tech_discussion".into(),
+            speaker_profile: Some("two_hosts".into()),
+            series,
+            poll_interval: std::time::Duration::from_millis(10),
+            max_wait: std::time::Duration::from_secs(5),
+        },
+        Arc::new(FolderSource::new("fixtures", fixtures(), 1 << 20)),
+        work.to_path_buf(),
+        1 << 20,
+        TextExtractor {
+            ebook_convert: None,
+            max_chars: 100_000,
+            max_chapters: 10,
+            timeout_secs: 5,
+        },
+        None,
+    )
+    .unwrap()
+}
+
+async fn fixture_book() -> Book {
+    let src = FolderSource::new("fixtures", fixtures(), 1 << 20);
+    let d = src.discover().await.unwrap().remove(0);
+    let mut b = book();
+    b.file_ref = d.file_ref;
+    b.content_hash = d.content_hash;
+    b
+}
+
+#[tokio::test]
+async fn open_notebook_generates_and_downloads_with_grounding_and_idempotent_name() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes"))
+        .and(header("authorization", "Bearer on-password"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/api/podcasts/generate")).and(body_partial_json(serde_json::json!({"episode_profile": "tech_discussion", "speaker_profile": "two_hosts"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "command:abc", "status": "submitted"}))).expect(1).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/podcasts/jobs/command:abc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "completed", "result": {"success": true, "episode_id": "episode:9"}})))
+        .mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes/episode:9/audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 4096]))
+        .mount(&server)
+        .await;
+
+    let work = tempfile::tempdir().unwrap();
+    let b = book_for_job().await;
+    let job = Job::new(
+        JobKind::Podcast,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let p = profile(ProfileKind::Podcast);
+    let g = on_gen(&server, work.path(), false);
+    let mut cp = Checkpoint::default();
+    g.extract(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    g.generate(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    g.validate(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    let audio = work
+        .path()
+        .join(job.id.to_string())
+        .join("output/episode.mp3");
+    assert_eq!(std::fs::metadata(audio).unwrap().len(), 4096);
+
+    let submit = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/podcasts/generate")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&submit.body).unwrap();
+    assert_eq!(body["episode_name"], format!("voxloom-{}", job.id));
+    assert!(body["content"]
+        .as_str()
+        .unwrap()
+        .contains("synthetic fixture"));
+    assert!(
+        body["briefing_suffix"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted"),
+        "prompt-injection guard is always sent"
+    );
+}
+
+async fn book_for_job() -> Book {
+    fixture_book().await
+}
+
+#[tokio::test]
+async fn open_notebook_reuses_an_existing_episode_after_a_restart() {
+    let server = MockServer::start().await;
+    let work = tempfile::tempdir().unwrap();
+    let b = book_for_job().await;
+    let job = Job::new(
+        JobKind::Podcast,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    Mock::given(method("GET")).and(path("/api/podcasts/episodes")).respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+        {"id": "episode:1", "name": format!("voxloom-{}", job.id), "audio_file": "podcasts/x.mp3", "job_status": "completed"}
+    ]))).mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/api/podcasts/generate"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes/episode:1/audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1u8; 10]))
+        .mount(&server)
+        .await;
+    let p = profile(ProfileKind::Podcast);
+    let g = on_gen(&server, work.path(), false);
+    let mut cp = Checkpoint::default();
+    g.extract(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    g.generate(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn open_notebook_series_makes_one_episode_per_chapter_and_maps_errors() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/podcasts/generate"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "j1"})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/jobs/j1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"status": "completed", "result": {"episode_id": "e1"}}),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes/e1/audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![1u8; 10]))
+        .mount(&server)
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let b = book_for_job().await;
+    let job = Job::new(
+        JobKind::PodcastSeries,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let p = profile(ProfileKind::Podcast);
+    let g = on_gen(&server, work.path(), true);
+    let mut cp = Checkpoint::default();
+    g.extract(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        cp.get("chapter_count"),
+        Some("2"),
+        "fixture has two chapters"
+    );
+    g.generate(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    let out = work.path().join(job.id.to_string()).join("output");
+    assert!(out.join("episode-001.mp3").exists() && out.join("episode-002.mp3").exists());
+
+    // Authentication failure is permanent; a failed job is retryable.
+    let bad = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&bad)
+        .await;
+    let g = on_gen(&bad, work.path(), false);
+    let mut cp = Checkpoint::default();
+    g.extract(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    let e = g
+        .generate(StageContext {
+            job: &job,
+            book: &b,
+            profile: &p,
+            checkpoint: &mut cp,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert!(!e.retryable);
+}

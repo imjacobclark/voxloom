@@ -25,7 +25,8 @@ const MAX_CAPTURE: usize = 16 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct CommandSpec {
     pub program: PathBuf,
-    /// Argument templates. `{input}`, `{output_dir}`, `{language}`, `{voice}`, `{title}` are substituted.
+    /// Argument templates. `{input}`, `{output_dir}`, `{language}`, `{language3}` (ISO 639-3), `{voice}`,
+    /// `{title}`, `{text}` and `{chapters_dir}` (the last two when extraction is configured) are substituted.
     #[serde(default)]
     pub args: Vec<String>,
     #[serde(default = "default_timeout")]
@@ -145,6 +146,56 @@ pub struct CommandGenerator {
     pub max_input_bytes: u64,
     /// Optional `ffprobe` binary used to verify output and measure duration.
     pub ffprobe: Option<PathBuf>,
+    /// When set, plain text and per-chapter files are extracted for `{text}` / `{chapters_dir}`.
+    pub extractor: Option<crate::text::TextExtractor>,
+}
+
+/// ISO 639-1/BCP-47 to ISO 639-3, for tools (ebook2audiobook) that want three-letter codes.
+/// Unknown input is passed through unchanged so a value that is already ISO 639-3 keeps working.
+pub fn iso639_3(tag: &str) -> String {
+    let primary = tag
+        .split(['-', '_'])
+        .next()
+        .unwrap_or(tag)
+        .to_ascii_lowercase();
+    let code = match primary.as_str() {
+        "en" => "eng",
+        "fr" => "fra",
+        "de" => "deu",
+        "es" => "spa",
+        "it" => "ita",
+        "pt" => "por",
+        "nl" => "nld",
+        "sv" => "swe",
+        "no" | "nb" | "nn" => "nor",
+        "da" => "dan",
+        "fi" => "fin",
+        "pl" => "pol",
+        "cs" => "ces",
+        "ru" => "rus",
+        "uk" => "ukr",
+        "tr" => "tur",
+        "ar" => "ara",
+        "he" => "heb",
+        "hi" => "hin",
+        "ja" => "jpn",
+        "ko" => "kor",
+        "zh" => "zho",
+        "el" => "ell",
+        "hu" => "hun",
+        "ro" => "ron",
+        "id" => "ind",
+        "vi" => "vie",
+        "th" => "tha",
+        "ca" => "cat",
+        "bg" => "bul",
+        "hr" => "hrv",
+        "sk" => "slk",
+        "sl" => "slv",
+        "sr" => "srp",
+        other => other,
+    };
+    code.to_owned()
 }
 
 impl CommandGenerator {
@@ -189,6 +240,13 @@ impl MediaGenerator for CommandGenerator {
             ));
         }
         ctx.checkpoint.set("input", format!("input/{name}"));
+        if let Some(ex) = &self.extractor {
+            let t = ex.extract(&input_dir.join(&name), &dir).await?;
+            ctx.checkpoint.set("text", "text/book.txt");
+            ctx.checkpoint.set("chapters_dir", "text/chapters");
+            ctx.checkpoint
+                .set("chapter_count", t.chapter_count.to_string());
+        }
         Ok(())
     }
 
@@ -209,7 +267,21 @@ impl MediaGenerator for CommandGenerator {
             .map_err(|e| StageError::retryable(e.to_string()))?;
         let lang = ctx.profile.language.clone();
         let voice = ctx.profile.tts_voice.clone().unwrap_or_default();
+        let text = ctx
+            .checkpoint
+            .get("text")
+            .map(|p| dir.join(p).to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let chapters = ctx
+            .checkpoint
+            .get("chapters_dir")
+            .map(|p| dir.join(p).to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let lang3 = iso639_3(&ctx.profile.language);
         let vars = [
+            ("text", text),
+            ("chapters_dir", chapters),
+            ("language3", lang3),
             ("input", input_path.to_string_lossy().into_owned()),
             ("output_dir", partial.to_string_lossy().into_owned()),
             ("language", lang),
@@ -228,6 +300,10 @@ impl MediaGenerator for CommandGenerator {
                 out.tail.trim()
             )));
         }
+        // Tools such as ebook2audiobook nest output in subfolders; publish expects a flat directory.
+        flatten_audio(&partial)
+            .await
+            .map_err(|e| StageError::retryable(format!("collecting output: {e}")))?;
         tokio::fs::rename(&partial, &done)
             .await
             .map_err(|e| StageError::retryable(format!("finalising output: {e}")))?;
@@ -238,71 +314,142 @@ impl MediaGenerator for CommandGenerator {
     async fn validate(&self, ctx: StageContext<'_>) -> Result<(), StageError> {
         let dir = self.workdir(&ctx);
         let out_dir = dir.join(ctx.checkpoint.get("output_dir").unwrap_or("output"));
-        let files = audio_files(&out_dir)
-            .await
-            .map_err(|e| StageError::retryable(format!("reading output: {e}")))?;
-        if files.is_empty() {
-            return Err(StageError::retryable("generator produced no audio files"));
-        }
-        let mut total = 0.0f64;
-        for f in &files {
-            let len = tokio::fs::metadata(f)
-                .await
-                .map_err(|e| StageError::retryable(e.to_string()))?
-                .len();
-            if len == 0 {
-                return Err(StageError::retryable(format!(
-                    "empty audio file {}",
-                    f.file_name().unwrap_or_default().to_string_lossy()
-                )));
-            }
-            if let Some(ffprobe) = &self.ffprobe {
-                let spec = CommandSpec {
-                    program: ffprobe.clone(),
-                    args: [
-                        "-v",
-                        "error",
-                        "-show_entries",
-                        "format=duration",
-                        "-of",
-                        "csv=p=0",
-                        "{file}",
-                    ]
-                    .map(String::from)
-                    .to_vec(),
-                    timeout_secs: 120,
-                    env: BTreeMap::new(),
-                    env_passthrough: default_passthrough(),
-                };
-                let path = f.to_string_lossy().into_owned();
-                let r = run(&spec, &[("file", path.as_str())], &dir).await?;
-                let secs: f64 = r
-                    .tail
-                    .trim()
-                    .lines()
-                    .last()
-                    .unwrap_or("")
-                    .trim()
-                    .parse()
-                    .unwrap_or(0.0);
-                if !r.status_ok || secs <= 0.0 {
-                    return Err(StageError::retryable(
-                        "ffprobe could not read a positive duration from the output",
-                    ));
-                }
-                total += secs;
-            }
-        }
-        if self.ffprobe.is_some() {
+        if let Some(total) = validate_audio_dir(&out_dir, self.ffprobe.as_deref(), &dir).await? {
             ctx.checkpoint.set("duration_secs", format!("{total:.3}"));
         }
         Ok(())
     }
 }
 
+/// Some tools write into a sub-folder. Move audio files found up to three levels down to the top of `root`
+/// (symlinks are ignored), so validation and publishing see one flat directory.
+async fn flatten_audio(root: &Path) -> std::io::Result<()> {
+    let mut stack = vec![(root.to_path_buf(), 0u8)];
+    while let Some((dir, depth)) = stack.pop() {
+        let mut rd = tokio::fs::read_dir(&dir).await?;
+        while let Some(e) = rd.next_entry().await? {
+            let ft = e.file_type().await?;
+            let p = e.path();
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < 3 {
+                    stack.push((p, depth + 1));
+                }
+            } else if dir != root && ft.is_file() {
+                let ok = p
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| AUDIO_EXTENSIONS.contains(&x.to_ascii_lowercase().as_str()));
+                if ok {
+                    let mut dest = root.join(p.file_name().unwrap_or_default());
+                    let mut n = 1;
+                    while tokio::fs::try_exists(&dest).await? {
+                        dest = root.join(format!(
+                            "{n}-{}",
+                            p.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                        n += 1;
+                    }
+                    tokio::fs::rename(&p, &dest).await?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check that `out_dir` holds non-empty audio files; with `ffprobe`, that each has a positive duration.
+/// Returns the total duration in seconds when `ffprobe` was used.
+pub async fn validate_audio_dir(
+    out_dir: &Path,
+    ffprobe: Option<&Path>,
+    cwd: &Path,
+) -> Result<Option<f64>, StageError> {
+    let files = audio_files(out_dir)
+        .await
+        .map_err(|e| StageError::retryable(format!("reading output: {e}")))?;
+    if files.is_empty() {
+        return Err(StageError::retryable("generator produced no audio files"));
+    }
+    let mut total = 0.0f64;
+    for f in &files {
+        let len = tokio::fs::metadata(f)
+            .await
+            .map_err(|e| StageError::retryable(e.to_string()))?
+            .len();
+        if len == 0 {
+            return Err(StageError::retryable(format!(
+                "empty audio file {}",
+                f.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
+        if let Some(ffprobe) = ffprobe {
+            let spec = CommandSpec {
+                program: ffprobe.to_path_buf(),
+                args: [
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                    "{file}",
+                ]
+                .map(String::from)
+                .to_vec(),
+                timeout_secs: 120,
+                env: BTreeMap::new(),
+                env_passthrough: default_passthrough(),
+            };
+            let path = f.to_string_lossy().into_owned();
+            let r = run(&spec, &[("file", path.as_str())], cwd).await?;
+            let secs: f64 = r
+                .tail
+                .trim()
+                .lines()
+                .last()
+                .unwrap_or("")
+                .trim()
+                .parse()
+                .unwrap_or(0.0);
+            if !r.status_ok || secs <= 0.0 {
+                return Err(StageError::retryable(
+                    "ffprobe could not read a positive duration from the output",
+                ));
+            }
+            total += secs;
+        }
+    }
+    Ok(ffprobe.map(|_| total))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flatten_moves_nested_audio_up() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        std::fs::write(dir.path().join("a/b/book.m4b"), "x").unwrap();
+        std::fs::write(dir.path().join("book.m4b"), "y").unwrap();
+        std::fs::write(dir.path().join("a/notes.txt"), "z").unwrap();
+        flatten_audio(dir.path()).await.unwrap();
+        assert!(dir.path().join("book.m4b").exists() && dir.path().join("1-book.m4b").exists());
+        assert!(
+            dir.path().join("a/notes.txt").exists(),
+            "non-audio files stay put"
+        );
+    }
+
+    #[test]
+    fn language_codes() {
+        assert_eq!(iso639_3("en"), "eng");
+        assert_eq!(iso639_3("pt-BR"), "por");
+        assert_eq!(iso639_3("deu"), "deu");
+    }
 
     fn spec(args: &[&str], timeout: u64) -> CommandSpec {
         CommandSpec {

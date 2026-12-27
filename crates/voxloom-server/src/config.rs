@@ -29,6 +29,8 @@ pub struct Config {
     #[serde(default)]
     pub generators: GeneratorsConfig,
     #[serde(default)]
+    pub extraction: ExtractionConfig,
+    #[serde(default)]
     pub telemetry: TelemetryConfig,
 }
 
@@ -204,8 +206,54 @@ pub struct ProviderConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratorConfig {
-    pub command: CommandSpec,
+    /// Run a command-line tool (ebook2audiobook, a podcast-creator wrapper, ...). Exactly one of
+    /// `command` and `open_notebook` must be set.
+    pub command: Option<CommandSpec>,
+    /// Delegate to an Open Notebook server over its REST API.
+    pub open_notebook: Option<OpenNotebookSection>,
     pub ffprobe: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenNotebookSection {
+    /// Name of a `[providers.<name>]` entry of kind `open_notebook`.
+    pub provider: String,
+    /// Episode profile configured inside Open Notebook (models, outline, language).
+    pub episode_profile: String,
+    /// Speaker profile configured inside Open Notebook (voices); optional if the episode profile names one.
+    pub speaker_profile: Option<String>,
+    #[serde(default = "default_poll")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_max_wait")]
+    pub max_wait_secs: u64,
+}
+fn default_poll() -> u64 {
+    5
+}
+fn default_max_wait() -> u64 {
+    4 * 3600
+}
+
+/// Plain-text extraction used by podcast generators.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExtractionConfig {
+    /// Absolute path of Calibre's `ebook-convert` (needed for anything but `.txt`).
+    pub ebook_convert: Option<PathBuf>,
+    pub max_chars: usize,
+    pub max_chapters: usize,
+    pub timeout_secs: u64,
+}
+impl Default for ExtractionConfig {
+    fn default() -> Self {
+        Self {
+            ebook_convert: None,
+            max_chars: 600_000,
+            max_chapters: 60,
+            timeout_secs: 600,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -359,18 +407,37 @@ impl Config {
             ("podcast", &self.generators.podcast),
             ("podcast_series", &self.generators.podcast_series),
         ] {
-            if let Some(g) = g {
-                if !g.command.program.is_absolute() {
-                    problems.push(format!(
-                        "generators.{name}.command.program must be an absolute path"
-                    ));
+            let Some(g) = g else { continue };
+            match (&g.command, &g.open_notebook) {
+                (Some(c), None) => {
+                    if !c.program.is_absolute() {
+                        problems.push(format!("generators.{name}.command.program must be an absolute path"));
+                    }
                 }
-                if g.ffprobe.as_ref().is_some_and(|p| !p.is_absolute()) {
-                    problems.push(format!(
-                        "generators.{name}.ffprobe must be an absolute path"
-                    ));
-                }
+                (None, Some(o)) => match self.providers.get(&o.provider) {
+                    Some(p) if p.kind == ProviderKind::OpenNotebook => {}
+                    Some(_) => problems.push(format!("generators.{name}.open_notebook.provider `{}` must have kind = \"open_notebook\"", o.provider)),
+                    None => problems.push(format!("generators.{name}.open_notebook.provider `{}` is not defined under [providers]", o.provider)),
+                },
+                _ => problems.push(format!("generators.{name}: set exactly one of `command` and `open_notebook`")),
             }
+            if name == "audiobook" && g.open_notebook.is_some() {
+                problems
+                    .push("generators.audiobook cannot use open_notebook (podcasts only)".into());
+            }
+            if g.ffprobe.as_ref().is_some_and(|p| !p.is_absolute()) {
+                problems.push(format!(
+                    "generators.{name}.ffprobe must be an absolute path"
+                ));
+            }
+        }
+        if self
+            .extraction
+            .ebook_convert
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute())
+        {
+            problems.push("extraction.ebook_convert must be an absolute path".into());
         }
         if !matches!(self.telemetry.log_format.as_str(), "json" | "text") {
             problems.push("telemetry.log_format must be `json` or `text`".into());
