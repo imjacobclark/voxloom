@@ -44,7 +44,7 @@ tower-http = { version = "0.6", features = ["cors", "limit", "timeout", "trace"]
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
-utoipa = { version = "5", features = ["chrono", "uuid"] }
+utoipa = { version = "6", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 wiremock = "0.6"
 voxloom-core = { version = "0.1.0", path = "crates/voxloom-core" }
