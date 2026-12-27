@@ -5,7 +5,18 @@ Voxloom's adapters encode assumptions about upstream HTTP APIs. Before each rele
 | Upstream | What to check | Where |
 | --- | --- | --- |
 | Audiobookshelf | `POST /api/upload` field names (`title`, `author`, `library`, `folder`), 409 on an existing folder, `GET /api/libraries/{id}/search` shape, `POST /api/libraries/{id}/scan` | `tests/contract/mod.rs` |
+| Open Notebook | `POST /api/podcasts/generate`, `GET /api/podcasts/jobs/{id}`, episodes list/audio/delete, `/health` (verified from source) | `tests/contract/mod.rs` |
 | BookOrbit | `/api/docs-json` for `POST /libraries/{id}/books`, `BookCard`, file download route | `tests/contract/mod.rs` |
 | ebook2audiobook / podcast-creator | Your `args` template matches the installed version's headless flags | your config |
 
 If a contract differs, update the adapter **and** its contract test together; never loosen a test to match a guess.
+
+## Status of each contract
+
+| Upstream | State |
+| --- | --- |
+| Audiobookshelf | Verified from source: multipart upload (409 on conflict, 403 without upload permission), `/ping`, library search. The library **scan needs an admin token**; uploads need the upload permission. |
+| BookOrbit | Verified from its API: bearer `bok_` tokens, paged `POST /libraries/{id}/books`, file download, `/auth/me`. No webhooks, so Voxloom polls. Upload back to BookOrbit is unverified and unused. |
+| Open Notebook | Verified from source (above). Exercised against wiremock only, not a live instance. |
+| ebook2audiobook | Flags verified from its README (`--headless --ebook --language <ISO-639-3> --output_dir --output_format`). Not run end to end in CI (needs GBs of models). |
+| podcast-creator | Python library; `tools/podcast-creator/voxloom_podcast_creator.py` wraps `create_podcast` (signature verified from source). Not run against the real library in CI. |

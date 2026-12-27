@@ -33,10 +33,10 @@ Voxloom is early (0.1). What is verified, and how:
 | --- | --- |
 | Detect new books (BookOrbit API, watched folder) | Implemented; contract-tested against synthetic BookOrbit-shaped responses. Not yet run against a live BookOrbit server. |
 | Durable workflow: idempotency, retries with backoff, cancel, regenerate, restart recovery, checkpoints | Implemented; unit, property, SQLite integration and crash-recovery tests pass. |
-| Audiobook / podcast generation | Run through a **configurable command** wrapping upstream tools. End-to-end tests use stand-in shell scripts; real ebook2audiobook and podcast-creator runs are not yet exercised in CI. A native Open Notebook HTTP adapter is not implemented. |
-| Publish to Audiobookshelf | Implemented; wiremock contract tests. Re-validate against your pinned Audiobookshelf version ([docs](docs/operations/upstream-validation.md)). |
+| Audiobook / podcast generation | Run through a **configurable command** wrapping upstream tools. End-to-end tests use stand-in shell scripts; real ebook2audiobook and podcast-creator runs are not exercised in CI (they need multi-GB models). A native Open Notebook HTTP adapter ([ADR-0007](docs/adr/0007-open-notebook-adapter.md)) is contract-tested against its source-verified API with wiremock. Calibre-based text extraction feeds chapter-level series. |
+| Publish to Audiobookshelf | Implemented; endpoints verified from Audiobookshelf source and covered by wiremock contract tests. Re-validate against your pinned Audiobookshelf version ([docs](docs/operations/upstream-validation.md)). |
 | iOS consumption | Provided by Audiobookshelf's iOS app and standard podcast clients via its RSS feeds; not tested by this repository ([docs](docs/operations/ios-clients.md)). |
-| NixOS deployment | Package, module and VM test written; **not yet evaluated or built in CI on a Nix machine**. |
+| NixOS deployment | Flake, package and module evaluate (`nix flake check`) and the package builds (`nix build`), run in Docker on aarch64-linux. The NixOS VM test is evaluated but **not run** here (needs KVM). Models can be auto-pulled from Hugging Face (`services.voxloom.models`), gated on explicit licence acceptance ([licences](docs/security/licences.md)). |
 | GPU | `deviceAllow` and GPU-utilisation metric exist; an optional smoke script is in `tests/gpu-smoke.sh`. Not exercised in CI. |
 
 ## Quick start (development)
