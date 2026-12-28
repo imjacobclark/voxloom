@@ -26,3 +26,4 @@ uses [Semantic Versioning](https://semver.org/).
 - Wait for transient Open Notebook API errors and reconcile uncertain submissions by episode name; allow up to an hour for individual API requests.
 - Optional GPU-only Fish Audio mode serializes speech on the selected CUDA GPU and waits for capacity without CPU synthesis fallback.
 - Give whole-book discussions more concrete source-grounded guidance and retain the generated outline as podcast show notes. Confirm the Audiobookshelf item by exact title and library, and publish episode titles, dates, authors and notes for Open Notebook podcasts.
+- Optional two-pass FFmpeg loudness mastering makes speech podcasts consistently audible with true-peak headroom before publication.

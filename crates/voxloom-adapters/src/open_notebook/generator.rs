@@ -13,7 +13,7 @@ use voxloom_core::errors::StageError;
 use voxloom_core::ports::{BookSource, MediaGenerator, StageContext};
 
 use crate::http::client;
-use crate::process::validate_audio_dir;
+use crate::process::{run, validate_audio_dir, CommandSpec};
 use crate::secret::Secret;
 use crate::text::TextExtractor;
 use crate::url_guard::join;
@@ -46,6 +46,8 @@ pub struct OpenNotebookConfig {
     pub max_wait: Duration,
     /// Optional character budget for evenly distributed whole-book podcast excerpts.
     pub max_source_chars: Option<usize>,
+    /// Optional FFmpeg executable for podcast loudness mastering.
+    pub mastering_ffmpeg: Option<PathBuf>,
 }
 
 fn balanced_excerpts(source: &str, budget: usize) -> String {
@@ -87,7 +89,7 @@ fn balanced_excerpts(source: &str, budget: usize) -> String {
 
 #[cfg(test)]
 mod excerpt_tests {
-    use super::balanced_excerpts;
+    use super::{balanced_excerpts, mastering_filter};
 
     #[test]
     fn preserves_short_sources_and_covers_long_sources_in_order() {
@@ -104,6 +106,17 @@ mod excerpt_tests {
         assert!(excerpt.contains("ENDING"));
         assert!(excerpt.contains("alpha é") && excerpt.contains("omega 語"));
         assert_eq!(excerpt.matches("Excerpt ").count(), 12);
+    }
+
+    #[test]
+    fn mastering_uses_measured_levels_and_rejects_silent_audio() {
+        let measured = r#"FFmpeg report
+        {"input_i":"-26.94","input_tp":"-6.79","input_lra":"5.8","input_thresh":"-37.18","target_offset":"0.79"}
+        Done"#;
+        let filter = mastering_filter(measured).unwrap();
+        assert!(filter.contains("dual_mono=true:measured_I=-26.94:measured_TP=-6.79"));
+        assert!(filter.ends_with(":offset=0.79:linear=true"));
+        assert!(mastering_filter(&measured.replace("-26.94", "-inf")).is_err());
     }
 }
 
@@ -178,6 +191,105 @@ fn status(s: reqwest::StatusCode) -> StageError {
         )),
         c => StageError::retryable(format!("open notebook returned HTTP {c}")),
     }
+}
+
+// A dual-mono measurement targets -19 LUFS for mono speech and -16 LUFS for
+// stereo. The true-peak headroom also accommodates MP3 re-encoding.
+const PODCAST_LOUDNORM: &str = "loudnorm=I=-16:TP=-2:LRA=11:dual_mono=true";
+
+fn mastering_filter(measurement: &str) -> Result<String, StageError> {
+    let start = measurement
+        .rfind('{')
+        .ok_or_else(|| StageError::retryable("FFmpeg did not report podcast loudness"))?;
+    let end = measurement
+        .rfind('}')
+        .filter(|end| *end > start)
+        .ok_or_else(|| StageError::retryable("FFmpeg did not report podcast loudness"))?;
+    let values: serde_json::Value = serde_json::from_str(&measurement[start..=end])
+        .map_err(|_| StageError::retryable("invalid FFmpeg podcast loudness measurement"))?;
+    let mut filter = PODCAST_LOUDNORM.to_owned();
+    for (option, field) in [
+        ("measured_I", "input_i"),
+        ("measured_TP", "input_tp"),
+        ("measured_LRA", "input_lra"),
+        ("measured_thresh", "input_thresh"),
+        ("offset", "target_offset"),
+    ] {
+        let value = values
+            .get(field)
+            .and_then(|v| v.as_str())
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| {
+                StageError::permanent(
+                    "podcast audio is silent or has an invalid loudness measurement",
+                )
+            })?;
+        filter.push_str(&format!(":{option}={value}"));
+    }
+    filter.push_str(":linear=true");
+    Ok(filter)
+}
+
+async fn master_audio(ffmpeg: &Path, dir: &Path, filename: &str) -> Result<(), StageError> {
+    let mut spec = CommandSpec {
+        program: ffmpeg.to_path_buf(),
+        args: [
+            "-hide_banner",
+            "-nostdin",
+            "-i",
+            filename,
+            "-af",
+            &format!("{PODCAST_LOUDNORM}:print_format=json"),
+            "-f",
+            "null",
+            "-",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect(),
+        timeout_secs: 3600,
+        env: Default::default(),
+        env_passthrough: vec!["PATH".into()],
+    };
+    let measurement = run(&spec, &[], dir).await?;
+    if !measurement.status_ok {
+        return Err(StageError::retryable(
+            "FFmpeg podcast loudness analysis failed",
+        ));
+    }
+    let filter = mastering_filter(&measurement.tail)?;
+    let mastered = format!(".mastered-{filename}");
+    spec.args = [
+        "-hide_banner",
+        "-nostdin",
+        "-v",
+        "error",
+        "-y",
+        "-i",
+        filename,
+        "-map",
+        "0:a:0",
+        "-af",
+        &filter,
+        "-ar",
+        "44100",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        "192k",
+        &mastered,
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let result = run(&spec, &[], dir).await?;
+    if !result.status_ok {
+        return Err(StageError::retryable("FFmpeg podcast mastering failed"));
+    }
+    tokio::fs::rename(dir.join(mastered), dir.join(filename))
+        .await
+        .map_err(|e| StageError::retryable(format!("saving mastered podcast: {e}")))
 }
 
 impl OpenNotebookGenerator {
@@ -593,6 +705,14 @@ impl MediaGenerator for OpenNotebookGenerator {
                 "episode.mp3".to_owned()
             };
             self.download(&id, &partial.join(&fname)).await?;
+            if let Some(ffmpeg) = &self.cfg.mastering_ffmpeg {
+                let _ = tokio::fs::write(
+                    dir.join("generation-progress"),
+                    format!("Mastering episode {} of {}", i + 1, inputs.len()),
+                )
+                .await;
+                master_audio(ffmpeg, &partial, &fname).await?;
+            }
             let title = if self.cfg.series {
                 format!("{} — Chapter {}", ctx.book.title.as_str(), i + 1)
             } else {

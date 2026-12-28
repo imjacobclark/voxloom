@@ -229,6 +229,8 @@ pub struct OpenNotebookSection {
     pub max_wait_secs: u64,
     /// Limit whole-book podcast input using excerpts distributed across the source.
     pub max_source_chars: Option<usize>,
+    /// FFmpeg binary for optional two-pass podcast loudness mastering.
+    pub mastering_ffmpeg: Option<PathBuf>,
 }
 fn default_poll() -> u64 {
     5

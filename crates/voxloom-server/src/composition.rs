@@ -227,6 +227,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
                     poll_interval: Duration::from_secs(o.poll_interval_secs.max(1)),
                     max_wait: Duration::from_secs(o.max_wait_secs),
                     max_source_chars: o.max_source_chars,
+                    mastering_ffmpeg: o.mastering_ffmpeg.clone(),
                 },
                 source.clone(),
                 work_dir.clone(),
