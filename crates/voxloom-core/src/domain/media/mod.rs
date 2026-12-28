@@ -40,6 +40,14 @@ pub struct PublishedMedia {
     pub url: Option<String>,
 }
 
+/// Listening metadata retained from a generated podcast's outline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodcastEpisodeMetadata {
+    pub filename: String,
+    pub title: String,
+    pub topics: Vec<String>,
+}
+
 /// Media item Voxloom has published, linked back to its book and job.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaItem {

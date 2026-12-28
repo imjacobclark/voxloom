@@ -15,10 +15,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Client, StatusCode};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio_util::io::ReaderStream;
 use url::Url;
-use voxloom_core::domain::media::PublishedMedia;
+use voxloom_core::domain::media::{PodcastEpisodeMetadata, PublishedMedia};
 use voxloom_core::errors::StageError;
 use voxloom_core::ports::{MediaPublisher, ProviderProbe, StageContext};
 
@@ -121,31 +121,206 @@ impl AudiobookshelfPublisher {
         library_id: &str,
         title: &str,
     ) -> Result<Option<String>, StageError> {
-        let mut url = join(&self.base, &format!("/api/libraries/{library_id}/search"));
-        url.query_pairs_mut().append_pair("q", title);
-        let resp = self
+        let folder_title = upload_folder_title(title);
+        for query in
+            std::iter::once(folder_title.as_str()).chain((folder_title != title).then_some(title))
+        {
+            let mut url = join(&self.base, &format!("/api/libraries/{library_id}/search"));
+            url.query_pairs_mut().append_pair("q", query);
+            let resp = self
+                .http
+                .get(url)
+                .bearer_auth(self.token.expose())
+                .send()
+                .await
+                .map_err(map_req)?;
+            if !resp.status().is_success() {
+                continue;
+            }
+            let v: Value = resp.json().await.map_err(map_req)?;
+            let item_id = ["book", "podcast"]
+                .into_iter()
+                .filter_map(|group| v.get(group).and_then(Value::as_array))
+                .flatten()
+                .filter_map(|entry| entry.get("libraryItem"))
+                .find(|item| {
+                    let item_title = item
+                        .pointer("/media/metadata/title")
+                        .and_then(Value::as_str);
+                    let folder = item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|path| path.rsplit(['/', '\\']).next());
+                    item.get("libraryId").and_then(Value::as_str) == Some(library_id)
+                        && (item_title == Some(title)
+                            || item_title == Some(folder_title.as_str())
+                            || folder == Some(folder_title.as_str()))
+                })
+                .and_then(|item| item.get("id").and_then(Value::as_str))
+                .map(str::to_owned);
+            if item_id.is_some() {
+                return Ok(item_id);
+            }
+        }
+        Ok(None)
+    }
+
+    async fn patch(&self, path: &str, body: &Value) -> Result<(), StageError> {
+        let response = self
+            .http
+            .patch(join(&self.base, path))
+            .bearer_auth(self.token.expose())
+            .json(body)
+            .send()
+            .await
+            .map_err(map_req)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(StageError::retryable(
+                "Audiobookshelf item or episode is not indexed yet",
+            ));
+        }
+        if !response.status().is_success() {
+            return Err(map_status(response.status()));
+        }
+        Ok(())
+    }
+
+    async fn enrich_podcast(
+        &self,
+        item_id: &str,
+        target: &AbsTarget,
+        ctx: &StageContext<'_>,
+        episodes: &[PodcastEpisodeMetadata],
+    ) -> Result<(), StageError> {
+        let mut url = join(&self.base, &format!("/api/items/{item_id}"));
+        url.query_pairs_mut().append_pair("expanded", "1");
+        let response = self
             .http
             .get(url)
             .bearer_auth(self.token.expose())
             .send()
             .await
             .map_err(map_req)?;
-        if !resp.status().is_success() {
-            return Ok(None);
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(StageError::retryable(
+                "Audiobookshelf podcast item is not indexed yet",
+            ));
         }
-        let v: Value = resp.json().await.map_err(map_req)?;
-        for group in ["book", "podcast"] {
-            if let Some(id) = v
-                .get(group)
-                .and_then(|g| g.get(0))
-                .and_then(|i| i.pointer("/libraryItem/id"))
+        if !response.status().is_success() {
+            return Err(map_status(response.status()));
+        }
+        let item: Value = response.json().await.map_err(map_req)?;
+        if item.get("mediaType").and_then(Value::as_str) != Some("podcast")
+            || item.get("libraryId").and_then(Value::as_str) != Some(target.library_id.as_str())
+        {
+            return Err(StageError::retryable(
+                "Audiobookshelf did not return the expected podcast item",
+            ));
+        }
+        let indexed = item
+            .pointer("/media/episodes")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                StageError::retryable("Audiobookshelf podcast episodes are not indexed yet")
+            })?;
+        let published = chrono::Utc::now();
+        for (index, episode) in episodes.iter().enumerate() {
+            let indexed_episode = indexed
+                .iter()
+                .find(|entry| {
+                    entry
+                        .pointer("/audioFile/metadata/filename")
+                        .and_then(Value::as_str)
+                        == Some(episode.filename.as_str())
+                })
+                .ok_or_else(|| {
+                    StageError::retryable(
+                        "Audiobookshelf has not indexed a generated podcast audio file",
+                    )
+                })?;
+            let episode_id = indexed_episode
+                .get("id")
                 .and_then(Value::as_str)
-            {
-                return Ok(Some(id.to_owned()));
-            }
+                .ok_or_else(|| StageError::retryable("Audiobookshelf episode has no identifier"))?;
+            self.patch(
+                &format!("/api/podcasts/{item_id}/episode/{episode_id}"),
+                &json!({
+                    "title": episode.title,
+                    "subtitle": "Voxloom book discussion",
+                    "description": show_notes(ctx.book.title.as_str(), &episode.topics),
+                    "episode": (index + 1).to_string(),
+                    "episodeType": "full",
+                    "pubDate": published.to_rfc2822(),
+                    "publishedAt": published.timestamp_millis(),
+                }),
+            )
+            .await?;
         }
-        Ok(None)
+        let topics: Vec<String> = episodes
+            .iter()
+            .flat_map(|episode| episode.topics.iter().cloned())
+            .take(32)
+            .collect();
+        let mut metadata = json!({
+            "title": if ctx.job.kind == voxloom_core::domain::workflow::JobKind::PodcastSeries { format!("{} (Podcast Series)", ctx.book.title.as_str()) } else { format!("{} (Podcast)", ctx.book.title.as_str()) },
+            "author": ctx.book.authors.join(", "),
+            "description": show_notes(ctx.book.title.as_str(), &topics),
+        });
+        if let Some(language) = &ctx.book.language {
+            metadata["language"] = json!(language);
+        }
+        self.patch(
+            &format!("/api/items/{item_id}/media"),
+            &json!({"metadata": metadata}),
+        )
+        .await
     }
+}
+
+/// Match the directory title produced by Audiobookshelf's upload sanitization.
+fn upload_folder_title(title: &str) -> String {
+    let replaced = title.replacen(':', " - ", 1);
+    let cleaned: String = replaced
+        .chars()
+        .filter(|c| !c.is_control() && !['/', '?', '<', '>', '\\', ':', '*', '|', '"'].contains(c))
+        .collect();
+    let cleaned = cleaned
+        .trim_end_matches(['.', ' '])
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut units = 0;
+    cleaned
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 127
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
+}
+
+fn escape_html(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn show_notes(title: &str, topics: &[String]) -> String {
+    let mut notes = format!(
+        "<p>A source-grounded discussion of {}.</p>",
+        escape_html(title)
+    );
+    if !topics.is_empty() {
+        notes.push_str("<p>Topics covered:</p><ul>");
+        for topic in topics {
+            notes.push_str(&format!("<li>{}</li>", escape_html(topic)));
+        }
+        notes.push_str("</ul>");
+    }
+    notes
 }
 
 fn map_req(e: reqwest::Error) -> StageError {
@@ -246,9 +421,17 @@ impl MediaPublisher for AudiobookshelfPublisher {
             .bearer_auth(self.token.expose())
             .send()
             .await;
-        // Audiobookshelf indexes the upload asynchronously (observed against a real server), so poll briefly.
+        // Audiobookshelf indexes uploads asynchronously. Podcasts with outline
+        // metadata must be indexed before their episode can be published fully.
+        let podcast_metadata: Option<Vec<PodcastEpisodeMetadata>> = ctx
+            .checkpoint
+            .get("podcast_episodes")
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| StageError::permanent(format!("invalid podcast metadata: {e}")))?;
+        let attempts = if podcast_metadata.is_some() { 60 } else { 10 };
         let mut item_id = None;
-        for attempt in 0..10 {
+        for attempt in 0..attempts {
             item_id = self
                 .find_item(&target.library_id, &title)
                 .await
@@ -256,9 +439,22 @@ impl MediaPublisher for AudiobookshelfPublisher {
             if item_id.is_some() {
                 break;
             }
-            if attempt < 9 {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            if attempt + 1 < attempts {
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    if podcast_metadata.is_some() {
+                        2000
+                    } else {
+                        500
+                    },
+                ))
+                .await;
             }
+        }
+        if let Some(episodes) = podcast_metadata {
+            let id = item_id.as_deref().ok_or_else(|| {
+                StageError::retryable("Audiobookshelf has not indexed the podcast yet")
+            })?;
+            self.enrich_podcast(id, target, &ctx, &episodes).await?;
         }
         let base = self.public_base.as_ref().unwrap_or(&self.base);
         let url = item_id

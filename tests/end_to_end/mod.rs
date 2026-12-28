@@ -80,10 +80,11 @@ async fn mock_abs() -> MockServer {
         .await;
     Mock::given(method("GET"))
         .and(path_regex(r"^/api/libraries/[^/]+/search$"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"book":[{"libraryItem":{"id":"li_1"}}],"podcast":[]})),
-        )
+        .respond_with(|request: &wiremock::Request| {
+            let title = request.url.query_pairs().find(|(key, _)| key == "q").unwrap().1;
+            let library = request.url.path().split('/').nth(3).unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({"book":[{"libraryItem":{"id":"li_1", "libraryId":library, "media":{"metadata":{"title":title}}}}],"podcast":[]}))
+        })
         .mount(&server)
         .await;
     server

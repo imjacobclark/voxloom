@@ -128,7 +128,7 @@ async fn audiobookshelf_upload_contract() {
         .and(path("/api/libraries/lib-books/search"))
         .and(query_param("q", "The Synthetic Tale"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
-            serde_json::json!({"book":[{"libraryItem":{"id":"li_123"}}],"podcast":[]}),
+            serde_json::json!({"book":[{"libraryItem":{"id":"li_123", "libraryId":"lib-books", "media":{"metadata":{"title":"The Synthetic Tale"}}}}],"podcast":[]}),
         ))
         .mount(&server)
         .await;
@@ -176,6 +176,83 @@ async fn audiobookshelf_upload_contract() {
         !body.contains("notes.sh"),
         "non-media files are not uploaded"
     );
+}
+
+#[tokio::test]
+async fn audiobookshelf_podcast_publishes_show_notes_and_episode_date() {
+    use voxloom_core::domain::media::PodcastEpisodeMetadata;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/upload"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/libraries/lib-pods/scan"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/api/libraries/lib-pods/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"podcast":[
+            {"libraryItem":{"id":"wrong", "libraryId":"lib-pods", "media":{"metadata":{"title":"Different book"}}}},
+            {"libraryItem":{"id":"pod-1", "libraryId":"lib-pods", "media":{"metadata":{"title":"The Synthetic Tale (Podcast)"}}}}
+        ]}))).mount(&server).await;
+    Mock::given(method("GET")).and(path("/api/items/pod-1")).and(query_param("expanded", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"mediaType":"podcast", "libraryId":"lib-pods", "media":{"episodes":[{"id":"ep-1", "audioFile":{"metadata":{"filename":"episode.mp3"}}}]}}))).mount(&server).await;
+    Mock::given(method("PATCH")).and(path("/api/podcasts/pod-1/episode/ep-1"))
+        .and(body_partial_json(serde_json::json!({"title":"The Synthetic Tale — Book discussion", "episode":"1", "episodeType":"full"})))
+        .respond_with(ResponseTemplate::new(200)).expect(1).mount(&server).await;
+    Mock::given(method("PATCH"))
+        .and(path("/api/items/pod-1/media"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let work = tempfile::tempdir().unwrap();
+    let b = book();
+    let job = Job::new(
+        JobKind::Podcast,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let out = work.path().join(job.id.to_string()).join("output");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("episode.mp3"), b"audio").unwrap();
+    let mut cp = Checkpoint::default();
+    cp.set("output_dir", "output");
+    cp.set(
+        "podcast_episodes",
+        serde_json::to_string(&vec![PodcastEpisodeMetadata {
+            filename: "episode.mp3".into(),
+            title: "The Synthetic Tale — Book discussion".into(),
+            topics: vec!["A < B".into()],
+        }])
+        .unwrap(),
+    );
+    let p = profile(ProfileKind::Podcast);
+    let published = publisher(&server, work.path())
+        .publish(StageContext {
+            job: &job,
+            book: &b,
+            profile: &p,
+            checkpoint: &mut cp,
+        })
+        .await
+        .unwrap();
+    assert_eq!(published.target_item_id.as_deref(), Some("pod-1"));
+    let patch = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/podcasts/pod-1/episode/ep-1")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
+    assert!(body["publishedAt"].as_i64().unwrap() > 0);
+    assert!(body["description"].as_str().unwrap().contains("A &lt; B"));
 }
 
 #[tokio::test]
@@ -484,6 +561,13 @@ async fn open_notebook_generates_and_downloads_with_grounding_and_idempotent_nam
         .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 4096]))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes/episode:9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "outline":{"segments":[{"name":"The evidence"},{"name":"Practical implications"}]}
+        })))
+        .mount(&server)
+        .await;
 
     let work = tempfile::tempdir().unwrap();
     let b = book_for_job().await;
@@ -527,6 +611,13 @@ async fn open_notebook_generates_and_downloads_with_grounding_and_idempotent_nam
         .join(job.id.to_string())
         .join("output/episode.mp3");
     assert_eq!(std::fs::metadata(audio).unwrap().len(), 4096);
+    let metadata: Vec<voxloom_core::domain::media::PodcastEpisodeMetadata> =
+        serde_json::from_str(cp.get("podcast_episodes").unwrap()).unwrap();
+    assert_eq!(metadata[0].filename, "episode.mp3");
+    assert_eq!(
+        metadata[0].topics,
+        vec!["The evidence", "Practical implications"]
+    );
 
     let submit = server
         .received_requests()
