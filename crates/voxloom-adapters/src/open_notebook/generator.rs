@@ -180,6 +180,9 @@ impl OpenNotebookGenerator {
         extractor: TextExtractor,
         ffprobe: Option<PathBuf>,
     ) -> reqwest::Result<Self> {
+        // Inference is asynchronous, but large uploads and a busy Notebook API
+        // can take considerably longer than two minutes to answer.
+        let request_timeout = cfg.max_wait.min(Duration::from_secs(3600));
         Ok(Self {
             cfg,
             source,
@@ -187,7 +190,7 @@ impl OpenNotebookGenerator {
             max_input_bytes,
             extractor,
             ffprobe,
-            http: client(Duration::from_secs(120))?,
+            http: client(request_timeout)?,
         })
     }
 
@@ -208,9 +211,13 @@ impl OpenNotebookGenerator {
         if !r.status().is_success() {
             return Err(status(r.status()));
         }
-        r.json()
-            .await
-            .map_err(|_| StageError::permanent("unexpected open notebook episode list shape"))
+        r.json().await.map_err(|e| {
+            if e.is_decode() {
+                StageError::permanent("unexpected open notebook episode list shape")
+            } else {
+                net(e)
+            }
+        })
     }
 
     fn finished(e: &Episode) -> bool {
@@ -229,7 +236,16 @@ impl OpenNotebookGenerator {
         let deadline = Instant::now() + self.cfg.max_wait;
         let mut submitted = false;
         loop {
-            let existing = self.episodes().await?.into_iter().find(|e| e.name == name);
+            let episodes = match self.episodes().await {
+                Ok(episodes) => episodes,
+                Err(e) if e.retryable && Instant::now() < deadline => {
+                    tracing::warn!("Open Notebook episode list unavailable; continuing to wait");
+                    tokio::time::sleep(self.cfg.poll_interval).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let existing = episodes.into_iter().find(|e| e.name == name);
             match existing {
                 Some(e) if Self::finished(&e) => return Ok(e.id),
                 Some(e) if Self::failed(&e) => {
@@ -255,21 +271,42 @@ impl OpenNotebookGenerator {
                         "content": content,
                         "briefing_suffix": GROUNDING,
                     });
-                    let r = self
+                    let r = match self
                         .req(reqwest::Method::POST, "/api/podcasts/generate")
                         .json(&body)
                         .send()
                         .await
-                        .map_err(net)?;
+                    {
+                        Ok(response) => response,
+                        Err(e) if e.is_connect() && Instant::now() < deadline => {
+                            tokio::time::sleep(self.cfg.poll_interval).await;
+                            continue;
+                        }
+                        Err(e) if e.is_timeout() || e.is_request() => {
+                            // The submit may have reached the server. Reconcile by
+                            // episode name instead of creating duplicate commands.
+                            submitted = true;
+                            tracing::warn!(
+                                "Open Notebook submit response unavailable; waiting for episode"
+                            );
+                            tokio::time::sleep(self.cfg.poll_interval).await;
+                            continue;
+                        }
+                        Err(e) => return Err(net(e)),
+                    };
                     if !r.status().is_success() {
                         let code = r.status();
                         let detail = r.text().await.unwrap_or_default();
                         return Err(with_detail(status(code), &detail));
                     }
-                    let job: Submitted = r.json().await.map_err(|_| {
-                        StageError::permanent("unexpected open notebook submit response")
-                    })?;
                     submitted = true;
+                    let job: Submitted = match r.json().await {
+                        Ok(job) => job,
+                        Err(_) => {
+                            tracing::warn!("Open Notebook accepted submit but the response could not be read; waiting for episode");
+                            continue;
+                        }
+                    };
                     if let Some(id) = self.wait_job(&job.job_id, deadline).await? {
                         return Ok(id);
                     }
@@ -296,21 +333,42 @@ impl OpenNotebookGenerator {
             ));
         }
         loop {
-            let r = self
+            let r = match self
                 .req(
                     reqwest::Method::GET,
                     &format!("/api/podcasts/jobs/{job_id}"),
                 )
                 .send()
                 .await
-                .map_err(net)?;
+            {
+                Ok(response) => response,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::time::sleep(self.cfg.poll_interval).await;
+                    continue;
+                }
+                Err(e) => return Err(net(e)),
+            };
             if !r.status().is_success() {
-                return Err(status(r.status()));
+                let error = status(r.status());
+                if error.retryable && Instant::now() < deadline {
+                    tokio::time::sleep(self.cfg.poll_interval).await;
+                    continue;
+                }
+                return Err(error);
             }
-            let s: JobStatus = r
-                .json()
-                .await
-                .map_err(|_| StageError::permanent("unexpected open notebook job status shape"))?;
+            let s: JobStatus = match r.json().await {
+                Ok(value) => value,
+                Err(e) if !e.is_decode() && Instant::now() < deadline => {
+                    tokio::time::sleep(self.cfg.poll_interval).await;
+                    continue;
+                }
+                Err(e) if e.is_decode() => {
+                    return Err(StageError::permanent(
+                        "unexpected open notebook job status shape",
+                    ))
+                }
+                Err(e) => return Err(net(e)),
+            };
             match s.status.as_str() {
                 "completed" => {
                     let ok = s

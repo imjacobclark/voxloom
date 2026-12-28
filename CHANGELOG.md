@@ -23,3 +23,5 @@ uses [Semantic Versioning](https://semver.org/).
 - Preserve audiobook synthesis sessions across retries and GPU/CPU fallback, wait for suitable GPU memory, and serialize access to the shared ebook2audiobook runtime.
 - Optional whole-book podcast source budgets sample excerpts in reading order across the book rather than sending a very large prompt. Log numeric generator progress during long-running commands.
 - Allow up to 48 hours for a native speech inference request and seven days for an audiobook conversion on slow local hardware.
+- Wait for transient Open Notebook API errors and reconcile uncertain submissions by episode name; allow up to an hour for individual API requests.
+- Optional GPU-only Fish Audio mode serializes speech on the selected CUDA GPU and waits for capacity without CPU synthesis fallback.

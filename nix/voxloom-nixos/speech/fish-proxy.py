@@ -1,4 +1,5 @@
 import http.client
+import fcntl
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ GPU_PORT = PORT + 1
 CPU_PORT = PORT + 2
 GPU_MIN_FREE_MIB = 8192
 GPU_WAIT_SECONDS = 75
+GPU_ONLY = os.environ.get("FISH_GPU_ONLY") == "1"
 GPU_IDLE_SECONDS = 60
 INFERENCE_TIMEOUT_SECONDS = 172800
 MAX_REQUEST_BYTES = 1024 * 1024
@@ -37,11 +39,11 @@ def gpu_available():
     deadline = time.monotonic() + GPU_WAIT_SECONDS
     while True:
         free = available_gpu_memory()
-        if free is None:
+        if free is None and not GPU_ONLY:
             return False
-        if free >= GPU_MIN_FREE_MIB:
+        if free is not None and free >= GPU_MIN_FREE_MIB:
             return True
-        if time.monotonic() >= deadline:
+        if not GPU_ONLY and time.monotonic() >= deadline:
             return False
         time.sleep(5)
 
@@ -62,6 +64,14 @@ def upstream(port, method, path, body=None):
 def render(body):
     global last_gpu_use
     with generation_lock:
+        if GPU_ONLY:
+            # The audiobook runner takes the same lock for its native GPU worker.
+            with open(os.environ["FISH_GPU_LOCK"], "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                gpu_available()
+                result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
+                last_gpu_use = time.monotonic() if result[0] == 200 else 0.0
+                return result
         if gpu_available():
             result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
             if result[0] < 500:
@@ -85,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         result = upstream(GPU_PORT, "GET", self.path)
-        if result[0] >= 500:
+        if result[0] >= 500 and not GPU_ONLY:
             result = upstream(CPU_PORT, "GET", self.path)
         self.send_result(*result)
 

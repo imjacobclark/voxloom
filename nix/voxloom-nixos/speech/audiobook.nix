@@ -11,7 +11,7 @@ let
   source = pkgs.applyPatches {
     name = "ebook2audiobook-narration-source";
     src = audio.source;
-    patches = [ ./narration.patch ./inference-timeout.patch ];
+    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ];
   };
   ebook = lib.getExe (
     pkgs.callPackage (audio.source + "/nix/package.nix") {
@@ -41,6 +41,11 @@ let
     mkdir -p "$(${pkgs.coreutils}/bin/dirname "$E2A_HOME")"
     exec 9>"$E2A_HOME.lock"
     ${pkgs.util-linux}/bin/flock 9
+    ${lib.optionalString (fish.enable && fish.gpuOnly) ''
+      printf '%s\n' 'Waiting for GPU' > "$device_file"
+      exec 8>${lib.escapeShellArg "${fish.directory}/fish-gpu.lock"}
+      ${pkgs.util-linux}/bin/flock 8
+    ''}
     # Adopt a legacy interrupted session only if its source copy is byte-identical
     # and newer than this job's input. Newly submitted regenerations get fresh IDs.
     marker="$(${pkgs.coreutils}/bin/dirname "$output")/.ebook2audiobook-session"
@@ -74,13 +79,26 @@ let
           ln ${lib.escapeShellArg "${fish.directory}/fish/fish-audio-s2-pro-q8_0.gguf"} "$cache/fish-audio-s2-pro-q8_0.gguf" || cp ${lib.escapeShellArg "${fish.directory}/fish/fish-audio-s2-pro-q8_0.gguf"} "$cache/fish-audio-s2-pro-q8_0.gguf"
         fi
       fi
+      ${lib.optionalString (!fish.gpuOnly) ''
       if [ -n "$(${gpuOrder} 0 8192)" ]; then
         for i in $(${pkgs.coreutils}/bin/seq 1 ${toString (audio.gpuWaitSeconds / 5)}); do
           [ -n "$(${gpuOrder} 8192)" ] && break
           sleep 5
         done
       fi
+      ''}
     ''}
+    ${if fish.enable && fish.gpuOnly then ''
+    # Wait for the configured GPU, including while Ollama or the speech server
+    # releases its model. Never launch a CPU conversion in this mode.
+    while ! ${gpuOrder} 8192 8192 | ${pkgs.gnugrep}/bin/grep -Fxq ${lib.escapeShellArg fish.gpuUuid}; do
+      sleep 5
+    done
+    device=$(${audio.nvidiaSmi} -i ${lib.escapeShellArg fish.gpuUuid} --query-gpu=name --format=csv,noheader) || device="CUDA"
+    printf '%s\n' "$device" > "$device_file"
+    export VOXLOOM_REQUIRE_CUDA=1
+    CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA && has_audio "$2"
+    '' else ''
     try_gpus() {
       for gpu in $(${gpuOrder} ${if fish.enable then "8192" else "0"}); do
         attempt=$(${pkgs.coreutils}/bin/mktemp -d "$output/gpu.XXXXXX")
@@ -97,6 +115,7 @@ let
     # The CPU still provides overflow when the GPU cannot fit the model.
     printf '%s\n' 'CPU' > "$device_file"
     CUDA_VISIBLE_DEVICES="" convert "$1" "$output" "$3" CPU && has_audio "$output"
+    ''}
   '';
 in
 {

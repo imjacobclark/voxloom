@@ -455,6 +455,13 @@ async fn open_notebook_generates_and_downloads_with_grounding_and_idempotent_nam
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/podcasts/episodes"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes"))
         .and(header("authorization", "Bearer on-password"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
         .up_to_n_times(1)
@@ -462,6 +469,13 @@ async fn open_notebook_generates_and_downloads_with_grounding_and_idempotent_nam
         .await;
     Mock::given(method("POST")).and(path("/api/podcasts/generate")).and(body_partial_json(serde_json::json!({"episode_profile": "tech_discussion", "speaker_profile": "two_hosts"})))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "command:abc", "status": "submitted"}))).expect(1).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/jobs/command:abc"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
     Mock::given(method("GET")).and(path("/api/podcasts/jobs/command:abc"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "completed", "result": {"success": true, "episode_id": "episode:9"}})))
         .mount(&server).await;

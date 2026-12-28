@@ -110,6 +110,11 @@ in
       type = lib.types.port;
       default = 8890;
     };
+    gpuOnly = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Queue speech on the configured GPU and disable CPU synthesis fallback.";
+    };
   };
   config = lib.mkIf (cfg.enable && fish.enable) {
     assertions = [
@@ -181,24 +186,22 @@ in
       '';
     };
     systemd.services.voxloom-fish-gpu = unit (fish.port + 1) "cuda";
-    systemd.services.voxloom-fish-cpu = unit (fish.port + 2) "cpu";
+    systemd.services.voxloom-fish-cpu = lib.mkIf (!fish.gpuOnly) (unit (fish.port + 2) "cpu");
     systemd.services.voxloom-fish-router = {
-      description = "Fish Audio GPU and CPU speech routing";
+      description = "Fish Audio speech routing";
       wantedBy = [ "multi-user.target" ];
       requires = [ "voxloom-fish-prepare.service" ];
-      wants = [
-        "voxloom-fish-gpu.service"
-        "voxloom-fish-cpu.service"
-      ];
+      wants = [ "voxloom-fish-gpu.service" ] ++ lib.optional (!fish.gpuOnly) "voxloom-fish-cpu.service";
       after = [
         "voxloom-fish-prepare.service"
         "voxloom-fish-gpu.service"
-        "voxloom-fish-cpu.service"
-      ];
+      ] ++ lib.optional (!fish.gpuOnly) "voxloom-fish-cpu.service";
       environment = {
         NVIDIA_SMI = fish.nvidiaSmi;
         FISH_GPU_UUID = gpu;
         FISH_PORT = toString fish.port;
+        FISH_GPU_ONLY = if fish.gpuOnly then "1" else "0";
+        FISH_GPU_LOCK = "${runtime}/fish-gpu.lock";
         FFMPEG = "${pkgs.ffmpeg}/bin/ffmpeg";
         FISH_VOICES = voices;
         FISH_REFERENCE_TEXT = referenceText;
