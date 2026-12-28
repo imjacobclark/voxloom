@@ -227,6 +227,8 @@ pub struct OpenNotebookSection {
     pub poll_interval_secs: u64,
     #[serde(default = "default_max_wait")]
     pub max_wait_secs: u64,
+    /// Limit whole-book podcast input using excerpts distributed across the source.
+    pub max_source_chars: Option<usize>,
 }
 fn default_poll() -> u64 {
     5
@@ -424,6 +426,15 @@ impl Config {
             if name == "audiobook" && g.open_notebook.is_some() {
                 problems
                     .push("generators.audiobook cannot use open_notebook (podcasts only)".into());
+            }
+            if g.open_notebook
+                .as_ref()
+                .and_then(|o| o.max_source_chars)
+                .is_some_and(|limit| limit < 1000)
+            {
+                problems.push(format!(
+                    "generators.{name}.open_notebook.max_source_chars must be at least 1000"
+                ));
             }
             if g.ffprobe.as_ref().is_some_and(|p| !p.is_absolute()) {
                 problems.push(format!(

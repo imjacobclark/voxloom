@@ -226,6 +226,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
                     series,
                     poll_interval: Duration::from_secs(o.poll_interval_secs.max(1)),
                     max_wait: Duration::from_secs(o.max_wait_secs),
+                    max_source_chars: o.max_source_chars,
                 },
                 source.clone(),
                 work_dir.clone(),

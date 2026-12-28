@@ -19,8 +19,8 @@ let
     }
   );
   gpuOrder = pkgs.writeShellScript "voxloom-audiobook-gpus" ''
-    ${pkgs.coreutils}/bin/timeout 10 ${audio.nvidiaSmi} --query-gpu=uuid,memory.free --format=csv,noheader,nounits |
-      ${pkgs.gawk}/bin/awk -F, -v min="$1" '$2 >= min' |
+    ${pkgs.coreutils}/bin/timeout 10 ${audio.nvidiaSmi} --query-gpu=uuid,memory.free,memory.total --format=csv,noheader,nounits |
+      ${pkgs.gawk}/bin/awk -F, -v min="$1" -v total="''${2:-0}" '$2 >= min && $3 >= total' |
       ${pkgs.coreutils}/bin/sort -t, -k2nr | ${pkgs.coreutils}/bin/cut -d, -f1
   '';
   engineArgs =
@@ -33,6 +33,36 @@ let
     export E2A_HOME=${lib.escapeShellArg audio.directory}
     export DO_NOT_TRACK=1
     output="$2"
+    # The workflow ID is stable for the job, including across device changes and
+    # daemon restarts. E2A resumes completed sentences from its own session.
+    session=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$output")")
+    mkdir -p "$(${pkgs.coreutils}/bin/dirname "$E2A_HOME")"
+    exec 9>"$E2A_HOME.lock"
+    ${pkgs.util-linux}/bin/flock 9
+    # Adopt a legacy interrupted session only if its source copy is byte-identical
+    # and newer than this job's input. Newly submitted regenerations get fresh IDs.
+    marker="$(${pkgs.coreutils}/bin/dirname "$output")/.ebook2audiobook-session"
+    if [ -s "$marker" ]; then
+      read -r session < "$marker"
+    elif [ ! -d "$E2A_HOME/tmp/proc-$session" ]; then
+      latest=""
+      for previous in "$E2A_HOME"/tmp/proc-*/*/"$(${pkgs.coreutils}/bin/basename "$1")"; do
+        [ -f "$previous" ] && [ "$previous" -nt "$1" ] || continue
+        [ -z "$latest" ] || [ "$previous" -nt "$latest" ] || continue
+        if ${pkgs.diffutils}/bin/cmp -s "$previous" "$1"; then latest="$previous"; fi
+      done
+      if [ -n "$latest" ]; then
+        legacy=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$(${pkgs.coreutils}/bin/dirname "$latest")")")
+        session="''${legacy#proc-}"
+      fi
+      printf '%s\n' "$session" > "$marker"
+    fi
+    convert() {
+      printf 'r\n' | ${ebook} --headless --workflow "$session" --ebook "$1" --language "$3" ${engineArgs} --device "$4" --output_dir "$2" --output_format m4b
+    }
+    has_audio() {
+      [ -n "$(${pkgs.findutils}/bin/find "$1" -type f -name '*.m4b' -print -quit)" ]
+    }
     ${lib.optionalString fish.enable ''
       # Reuse the pinned GGUF when the upstream bootstrap has installed its app.
       if [ -f "$E2A_HOME/VERSION.txt" ]; then
@@ -42,20 +72,26 @@ let
           ln ${lib.escapeShellArg "${fish.directory}/fish/fish-audio-s2-pro-q8_0.gguf"} "$cache/fish-audio-s2-pro-q8_0.gguf" || cp ${lib.escapeShellArg "${fish.directory}/fish/fish-audio-s2-pro-q8_0.gguf"} "$cache/fish-audio-s2-pro-q8_0.gguf"
         fi
       fi
-      for i in $(${pkgs.coreutils}/bin/seq 1 13); do
-        [ -n "$(${gpuOrder} 8192)" ] && break
-        sleep 5
-      done
-    ''}
-    for gpu in $(${gpuOrder} ${if fish.enable then "8192" else "0"}); do
-      attempt=$(${pkgs.coreutils}/bin/mktemp -d "$output/gpu.XXXXXX")
-      if CUDA_VISIBLE_DEVICES="$gpu" ${ebook} --headless --ebook "$1" --language "$3" ${engineArgs} --device CUDA --output_dir "$attempt" --output_format m4b &&
-        [ -n "$(${pkgs.findutils}/bin/find "$attempt" -type f -name '*.m4b' -print -quit)" ]; then
-        exit 0
+      if [ -n "$(${gpuOrder} 0 8192)" ]; then
+        for i in $(${pkgs.coreutils}/bin/seq 1 ${toString (audio.gpuWaitSeconds / 5)}); do
+          [ -n "$(${gpuOrder} 8192)" ] && break
+          sleep 5
+        done
       fi
-      ${pkgs.coreutils}/bin/rm -rf -- "$attempt"
-    done
-    exec env CUDA_VISIBLE_DEVICES="" ${ebook} --headless --ebook "$1" --language "$3" ${engineArgs} --device CPU --output_dir "$output" --output_format m4b
+    ''}
+    try_gpus() {
+      for gpu in $(${gpuOrder} ${if fish.enable then "8192" else "0"}); do
+        attempt=$(${pkgs.coreutils}/bin/mktemp -d "$output/gpu.XXXXXX")
+        if CUDA_VISIBLE_DEVICES="$gpu" convert "$1" "$attempt" "$3" CUDA && has_audio "$attempt"; then
+          return 0
+        fi
+        ${pkgs.coreutils}/bin/rm -rf -- "$attempt"
+      done
+      return 1
+    }
+    if try_gpus "$1" "$2" "$3"; then exit 0; fi
+    # The CPU still provides overflow when the GPU cannot fit the model.
+    CUDA_VISIBLE_DEVICES="" convert "$1" "$output" "$3" CPU && has_audio "$output"
   '';
 in
 {
@@ -72,6 +108,11 @@ in
     nvidiaSmi = lib.mkOption {
       type = lib.types.str;
       default = "nvidia-smi";
+    };
+    gpuWaitSeconds = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 300;
+      description = "Maximum wait for a capable GPU to free memory before starting Fish Audio on CPU.";
     };
   };
   config = lib.mkIf (cfg.enable && audio.enable) {

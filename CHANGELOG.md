@@ -19,3 +19,5 @@ uses [Semantic Versioning](https://semver.org/).
 - ebook2audiobook narration and chapter metadata clean up letter-spaced headings, internal pause markers, and explicitly marked title and cover pages.
 - Skip contents documents and sections and combine consecutive spine fragments into logical audiobook chapters. Podcast briefings omit navigation and contents pages.
 - Hide API token controls on deployments that use unauthenticated loopback access.
+- Preserve audiobook synthesis sessions across retries and GPU/CPU fallback, wait for suitable GPU memory, and serialize access to the shared ebook2audiobook runtime.
+- Optional whole-book podcast source budgets sample excerpts in reading order across the book rather than sending a very large prompt. Log numeric generator progress during long-running commands.

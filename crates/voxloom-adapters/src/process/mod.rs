@@ -9,12 +9,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tracing::Instrument;
 use voxloom_core::errors::StageError;
 use voxloom_core::ports::{BookSource, MediaGenerator, StageContext};
 
@@ -64,6 +65,7 @@ fn substitute(template: &str, vars: &[(&str, &str)]) -> String {
 async fn read_bounded<R: AsyncReadExt + Unpin>(mut r: R) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut last_progress = Instant::now();
     while let Ok(n) = r.read(&mut buf).await {
         if n == 0 {
             break;
@@ -72,6 +74,25 @@ async fn read_bounded<R: AsyncReadExt + Unpin>(mut r: R) -> Vec<u8> {
         if kept.len() > MAX_CAPTURE * 2 {
             let cut = kept.len() - MAX_CAPTURE;
             kept.drain(..cut); // keep only the tail
+        }
+        if last_progress.elapsed() >= Duration::from_secs(60) {
+            // Log numeric progress only, never extracted text or spoken content.
+            let capture = String::from_utf8_lossy(&kept);
+            if let Some(progress) = capture
+                .split(['\r', '\n'])
+                .rev()
+                .map(str::trim)
+                .find(|line| {
+                    line.contains('%')
+                        && line.contains('/')
+                        && line
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '.' | '%' | ':' | '/'))
+                })
+            {
+                tracing::info!(progress, "generator progress");
+                last_progress = Instant::now();
+            }
         }
     }
     kept
@@ -100,8 +121,14 @@ pub async fn run(
     let mut child = cmd.spawn().map_err(|e| {
         StageError::permanent(format!("cannot start `{}`: {e}", spec.program.display()))
     })?;
-    let out = child.stdout.take().map(|o| tokio::spawn(read_bounded(o)));
-    let err = child.stderr.take().map(|e| tokio::spawn(read_bounded(e)));
+    let out = child
+        .stdout
+        .take()
+        .map(|o| tokio::spawn(read_bounded(o).in_current_span()));
+    let err = child
+        .stderr
+        .take()
+        .map(|e| tokio::spawn(read_bounded(e).in_current_span()));
     let status =
         match tokio::time::timeout(Duration::from_secs(spec.timeout_secs), child.wait()).await {
             Ok(Ok(s)) => s,
