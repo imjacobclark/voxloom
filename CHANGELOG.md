@@ -13,6 +13,7 @@ uses [Semantic Versioning](https://semver.org/).
 - REST API `/api/v1` with OpenAPI, Prometheus metrics, OpenTelemetry tracing, JSON logs and a minimal operations console.
 - NixOS module with systemd sandboxing; CI, security scanning and release workflows.
 - Optional Fish Audio S2 Pro GGUF speech service with NVIDIA GPU selection, CPU fallback, and synthetic reference voices for podcasts and audiobooks.
+- Optional reconciliation of published Audiobookshelf audiobooks into linked BookOrbit editions, including existing completed jobs.
 
 ### Fixed
 - ebook2audiobook narration and chapter metadata clean up letter-spaced headings, internal pause markers, and explicitly marked title and cover pages.
