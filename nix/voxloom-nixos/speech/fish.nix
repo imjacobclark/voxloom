@@ -1,0 +1,206 @@
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+let
+  cfg = config.services.voxloom;
+  fish = cfg.fishAudio;
+  runtime = fish.directory;
+  voices = "${runtime}/fish/voices";
+  model = "${runtime}/fish/fish-audio-s2-pro-q8_0.gguf";
+  gpu = fish.gpuUuid;
+  referenceText = "The morning light filled the room as we opened a new book. Every page offers a chance to discover a different perspective and understand the world a little better.";
+  archive = pkgs.fetchurl {
+    url = "https://github.com/ROBERT-MCDOWELL/py-pkg/releases/download/audiocpp/audiocpp-server-linux-x64-cuda12.tar.gz";
+    hash = "sha256-9smG8+s3Wa4cpM2q+6vn2r7lxPQkeRSN1ZUM/+IbcYs=";
+  };
+  package = pkgs.runCommand "voxloom-audiocpp-0.9.9" { } ''
+    mkdir -p "$out"
+    tar -xzf ${archive} --strip-components=1 -C "$out"
+  '';
+  environment = pkgs.buildFHSEnv {
+    name = "voxloom-fish-runtime";
+    targetPkgs =
+      p: with p; [
+        stdenv.cc.cc.lib
+        zlib
+        soxr
+        libsndfile
+        libglvnd
+        vulkan-loader
+      ];
+    runScript = "bash";
+  };
+  serverConfig =
+    port: backend:
+    pkgs.writeText "fish-${backend}.json" (
+      builtins.toJSON {
+        host = "127.0.0.1";
+        inherit port backend;
+        device = 0;
+        threads = 6;
+        lazy_load = true;
+        max_loaded_models = 1;
+        idle_unload_ms = 60000;
+        ui = true;
+        ui_management = false;
+        models = [
+          {
+            id = "fish_audio_s2_pro";
+            family = "fish_audio";
+            path = model;
+            task = "tts";
+            mode = "offline";
+          }
+        ];
+      }
+    );
+  server =
+    port: backend:
+    pkgs.writeShellScript "fish-${backend}" ''
+      set -eu
+      cd ${package}
+      export LD_LIBRARY_PATH=${package}/lib:/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+      exec ${package}/audiocpp_server --config ${serverConfig port backend}
+    '';
+  unit = port: backend: {
+    description = "Fish Audio S2 Pro (${backend})";
+    wantedBy = [ "multi-user.target" ];
+    requires = [ "voxloom-fish-prepare.service" ];
+    after = [ "voxloom-fish-prepare.service" ];
+    environment = {
+      HOME = runtime;
+      CUDA_VISIBLE_DEVICES = if backend == "cuda" then gpu else "";
+    };
+    serviceConfig = {
+      User = cfg.user;
+      Group = cfg.group;
+      ExecStart = "${lib.getExe environment} ${server port backend}";
+      Restart = "on-failure";
+      RestartSec = 10;
+    };
+  };
+in
+{
+  options.services.voxloom.fishAudio = {
+    enable = lib.mkEnableOption "Fish Audio S2 Pro speech synthesis";
+    directory = lib.mkOption {
+      type = lib.types.str;
+      default = cfg.models.directory;
+    };
+    gpuUuid = lib.mkOption {
+      type = lib.types.str;
+      description = "NVIDIA GPU UUID for Fish Audio.";
+    };
+    nvidiaSmi = lib.mkOption {
+      type = lib.types.str;
+      description = "Path to nvidia-smi.";
+    };
+    referenceUrl = lib.mkOption {
+      type = lib.types.str;
+      default = "http://127.0.0.1:8880/v1/audio/speech";
+    };
+    referenceServices = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+    };
+    port = lib.mkOption {
+      type = lib.types.port;
+      default = 8890;
+    };
+  };
+  config = lib.mkIf (cfg.enable && fish.enable) {
+    assertions = [
+      {
+        assertion = lib.elem "fish-audio-research-license" cfg.models.acceptedLicences;
+        message = "Fish Audio S2 Pro requires acceptance of the fish-audio-research-license.";
+      }
+    ];
+    systemd.tmpfiles.rules = [ "d ${runtime} 0750 ${cfg.user} ${cfg.group} -" ];
+    systemd.services.voxloom = {
+      requires = [ "voxloom-fish-prepare.service" ];
+      wants = [ "voxloom-fish-router.service" ];
+      after = [
+        "voxloom-fish-prepare.service"
+        "voxloom-fish-router.service"
+      ];
+    };
+    systemd.services.voxloom-fish-prepare = {
+      description = "Prepare Fish Audio model and synthetic reference voices";
+      wants = [ "network-online.target" ] ++ fish.referenceServices;
+      after = [ "network-online.target" ] ++ fish.referenceServices;
+      unitConfig.RequiresMountsFor = runtime;
+      path = [
+        pkgs.curl
+        pkgs.coreutils
+        pkgs.jq
+        pkgs.ffmpeg
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        User = cfg.user;
+        Group = cfg.group;
+        TimeoutStartSec = "4h";
+      };
+      script = ''
+        set -euo pipefail
+        mkdir -p "$(dirname ${model})" ${voices}
+        checksum=4f051347079cfb61f9ef2996f67057229e486fefce31374721b5690940dfc34a
+        if ! printf '%s  %s\n' "$checksum" ${model} | sha256sum --check --status; then
+          curl --fail --location --retry 5 --continue-at - --output ${model}.partial \
+            https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/6f45df32f8fb283e4cfce3d3e1cb7688986fcbe6/Fish-Audio-S2-Pro-GGUF/fish-audio-s2-pro-q8_0.gguf
+          if ! printf '%s  %s\n' "$checksum" ${model}.partial | sha256sum --check --status; then
+            rm -f ${model}.partial
+            exit 1
+          fi
+          mv ${model}.partial ${model}
+        fi
+        for voice in af_heart am_michael; do
+          if ! ffprobe -v error "${voices}/$voice.wav" >/dev/null 2>&1; then
+            jq -n --arg voice "$voice" --arg input ${lib.escapeShellArg referenceText} \
+              '{model:"kokoro",voice:$voice,input:$input,response_format:"wav"}' |
+              curl --fail --retry 20 --retry-all-errors --retry-delay 10 --max-time 300 \
+                -H 'Content-Type: application/json' --data-binary @- \
+                ${lib.escapeShellArg fish.referenceUrl} -o "${voices}/$voice.partial.wav"
+            ffprobe -v error "${voices}/$voice.partial.wav"
+            mv "${voices}/$voice.partial.wav" "${voices}/$voice.wav"
+          fi
+        done
+      '';
+    };
+    systemd.services.voxloom-fish-gpu = unit (fish.port + 1) "cuda";
+    systemd.services.voxloom-fish-cpu = unit (fish.port + 2) "cpu";
+    systemd.services.voxloom-fish-router = {
+      description = "Fish Audio GPU and CPU speech routing";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "voxloom-fish-prepare.service" ];
+      wants = [
+        "voxloom-fish-gpu.service"
+        "voxloom-fish-cpu.service"
+      ];
+      after = [
+        "voxloom-fish-prepare.service"
+        "voxloom-fish-gpu.service"
+        "voxloom-fish-cpu.service"
+      ];
+      environment = {
+        NVIDIA_SMI = fish.nvidiaSmi;
+        FISH_GPU_UUID = gpu;
+        FISH_PORT = toString fish.port;
+        FFMPEG = "${pkgs.ffmpeg}/bin/ffmpeg";
+        FISH_VOICES = voices;
+        FISH_REFERENCE_TEXT = referenceText;
+      };
+      serviceConfig = {
+        User = cfg.user;
+        Group = cfg.group;
+        ExecStart = "${pkgs.python3}/bin/python3 ${./fish-proxy.py}";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+  };
+}

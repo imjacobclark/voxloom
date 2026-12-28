@@ -36,6 +36,7 @@ let
   service = import ./service.nix { inherit lib cfg configFile; };
 in
 {
+  imports = [ ./speech/fish.nix ./speech/audiobook.nix ];
   options.services.voxloom = {
     enable = lib.mkEnableOption "Voxloom, the self-hosted ebook to audiobook and podcast service";
 

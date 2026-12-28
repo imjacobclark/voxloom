@@ -50,3 +50,11 @@ Notes
 * Generators (ebook2audiobook, podcast-creator, ffmpeg) are separate programs. Package them with Nix or make them available on `readOnlyPaths`, and give `program` as an absolute path.
 * Tailscale, a reverse proxy or a VPN are optional ways to reach the loopback service; none is assumed.
 * Run Audiobookshelf with the NixOS `services.audiobookshelf` module or your preferred method; Voxloom only needs its URL and an API token.
+
+## Managed audiobook and Fish Audio generation
+
+The optional `services.voxloom.ebook2audiobook` module packages a pinned upstream source tree with narration fixes and configures the command generator. Set `source` to a pinned ebook2audiobook flake's `outPath`, and `directory` to its persistent runtime directory. Its wrapper chooses GPUs by free VRAM and retries on CPU if necessary. The upstream launcher manages its own model and Python environment.
+
+To use Fish Audio S2 Pro for both audiobooks and podcasts, enable `services.voxloom.fishAudio`, accept `fish-audio-research-license` in `models.acceptedLicences`, and configure `gpuUuid`, `nvidiaSmi`, and `directory`. The module downloads the pinned Q8 GGUF and prepares two synthetic reference voices using a compatible Kokoro endpoint (`referenceUrl`, with optional `referenceServices` for startup ordering). It serves the OpenAI-compatible speech endpoint on loopback port 8890 by default. Configure Open Notebook's TTS credential to reach that endpoint and use model `fish_audio_s2_pro` with voice IDs `af_heart` and `am_michael`. A reverse proxy or container bridge is deployment-specific.
+
+Fish Audio requires an x86-64 Linux CUDA 12 runtime for the packaged server. The GPU needs at least 8 GiB free for the Q8 model; smaller GPUs remain available for other inference, and the speech service falls back to CPU when there is insufficient free VRAM. Allow the service user write access to any runtime directories outside the default state directory.

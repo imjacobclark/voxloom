@@ -1,0 +1,73 @@
+--- a/lib/core.py
++++ b/lib/core.py
+@@ -2036,6 +2036,11 @@
+     models_used(lang_dir)
+     return nlp
+
++def clean_display_heading(title:str)->str:
++    # Typeset headings sometimes space every letter. Keep acronyms intact as words.
++    title = re.sub(r'(?<!\w)(?:[A-Z]\s+){2,}[A-Z](?!\w)', lambda m: ''.join(m.group().split()), title)
++    return ' '.join(title.split())
++
+ def filter_blocks(session_id:str, idx:int, doc:EpubHtml, stanza_nlp:Pipeline, is_num2words_compat:bool, non_text_filter:NonTextFilter, zf:zipfile.ZipFile=None, zip_names:set=None, zip_basenames:dict=None, note_targets:dict|None=None, known_words:set|None=None, title_romans:set|None=None, known_abbrs:set|None=None)->str|None:
+
+     def _tuple_row(node:Any, last_text_char:str|None=None, in_heading:bool=False)->Generator[tuple[str, Any], None, None]|None:
+@@ -2057,14 +2062,13 @@
+                     name = child.name.lower()
+                     if name in heading_tags:
+                         # Process heading tag and all its children as heading content
+-                        title = child.get_text(strip=True)
++                        title = clean_display_heading(child.get_text(' ', strip=True))
+                         if title:
+                             # Add break before heading if needed (only if not already in heading)
+                             if prev_child_had_data and not in_heading:
+                                 yield ('break', sml_token("break"))
+-                            # Always process heading children recursively to handle nested elements
+-                            for inner in _tuple_row(child, last_text_char, in_heading=True):
+-                                yield inner
++                            # A heading is one utterance, even when styled with nested spans.
++                            yield ('heading', title)
+                             # After finishing the heading, yield a pause marker
+                             yield ('pause', sml_token("pause"))
+                             last_text_char = title[-1]
+@@ -2111,7 +2115,7 @@
+         session = context.get_session(session_id)
+         if session and session.get('id', False):
+             lang, lang_iso1, tts_engine = session['language'], session['language_iso1'], session['tts_engine']
+-            heading_tags = [f'h{i}' for i in range(1, 5)]
++            heading_tags = [f'h{i}' for i in range(1, 7)]
+             # li: list items are lines of their own, not one run-on sentence
+             break_tags = ['br', 'p', 'span', 'li']
+             pause_tags = ['div']
+@@ -2124,6 +2128,11 @@
+                 msg = legends['msg_no_body_skip']
+                 print(msg)
+                 return ''
++            # Publishers often omit EPUB semantics from the decorative title pages.
++            # Restrict the filename fallback to opening documents with explicit names.
++            stem = re.sub(r'[^a-z]', '', posixpath.basename(doc.get_name()).rsplit('.', 1)[0].lower())
++            if idx < 5 and stem in {'cover', 'titlepage', 'halftitle', 'copyrightpage'}:
++                return ''
+             # Skip known non-chapter types
+             epub_type = body.get('epub:type', '').lower()
+             if not epub_type:
+@@ -2141,7 +2150,7 @@
+                 return ''
+             # whole doc declared as notes (body only, a trailing notes <section> must not skip its chapter)
+             body_type = f"{body.get('epub:type', '')} {body.get('role', '')}".lower()
+-            if any(part in body_type for part in ('footnote', 'endnote', 'rearnote')):
++            if any(part in body_type for part in ('footnote', 'endnote', 'rearnote', 'doc-titlepage', 'doc-cover')):
+                 msg = legends['msg_no_body_part_skip']
+                 print(msg)
+                 return ''
+@@ -5507,7 +5516,9 @@
+ def sanitize_meta_chapter_title(title:str, max_bytes:int=140)->str:
+     # avoid None and embedded NULs which some muxers accidentally keep
+     title = (title or '').replace('\x00', '')
+-    title = title.replace(sml_token('pause'), '')
++    # First-sentence fallback can contain internal speech markup and separators.
++    title = re.sub(r'\s*;?\s*\[(?:break|pause)\]\s*', '. ', title, flags=re.IGNORECASE)
++    title = clean_display_heading(title).strip(' .;')
+     return ellipsize_utf8_bytes(title, max_bytes=max_bytes, ellipsis='…')
+
+ def strip_invalid_filename_characters(filename:str, max_bytes:int=200)->str:
