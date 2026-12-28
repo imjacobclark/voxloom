@@ -5,6 +5,7 @@
 //! data: it calls the authenticated API from the browser with a token the operator pastes in, which is
 //! kept in `sessionStorage` only. All dynamic text is inserted with `textContent`.
 
+use axum::extract::State;
 use axum::http::{header, HeaderValue};
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
@@ -14,7 +15,7 @@ use crate::state::AppState;
 
 const INDEX: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Voxloom</title><link rel="stylesheet" href="/ui.css"></head><body>
-<header><h1>Voxloom</h1><label>API token <input id="token" type="password" autocomplete="off"></label><button id="save">Use token</button><button id="sync">Sync library</button></header>
+<header><h1>Voxloom</h1><!--AUTH_CONTROLS--><button id="sync">Sync library</button></header>
 <main><section><h2>Integrations</h2><ul id="providers"></ul></section>
 <section><h2>Jobs</h2><label>State <select id="filter"><option value="">all</option><option>queued</option><option>extracting</option><option>generating</option><option>validating</option><option>publishing</option><option>failed</option><option>completed</option><option>cancelled</option></select></label>
 <table><thead><tr><th>Kind</th><th>Book</th><th>State</th><th>Attempt</th><th>Detail</th><th></th></tr></thead><tbody id="jobs"></tbody></table></section>
@@ -23,7 +24,7 @@ const INDEX: &str = r#"<!doctype html><html lang="en"><head><meta charset="utf-8
 const JS: &str = r#"(()=>{
 const $=id=>document.getElementById(id), msg=t=>{$('msg').textContent=t};
 const tok=()=>sessionStorage.getItem('voxloom-token')||'';
-async function api(path,opt={}){const r=await fetch('/api/v1'+path,{...opt,headers:{'Authorization':'Bearer '+tok(),'Content-Type':'application/json'}});
+async function api(path,opt={}){const headers={'Content-Type':'application/json'};if(tok())headers.Authorization='Bearer '+tok();const r=await fetch('/api/v1'+path,{...opt,headers});
  if(!r.ok){let m=r.status+'';try{m=(await r.json()).error.message}catch(e){}throw new Error(m)}return r.headers.get('content-type')?.includes('json')?r.json():r.text()}
 function el(tag,text,cls){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(cls)e.className=cls;return e}
 async function act(id,verb,q=''){try{await api('/jobs/'+id+'/'+verb+q,{method:'POST'});msg(verb+' ok');load()}catch(e){msg(e.message)}}
@@ -41,7 +42,7 @@ async function load(){
    b('Regenerate',()=>act(j.id,'regenerate'));tr.append(td);tb.append(tr)}
   msg('updated '+new Date().toLocaleTimeString())
  }catch(e){msg(e.message)}}
-$('save').onclick=()=>{sessionStorage.setItem('voxloom-token',$('token').value);$('token').value='';load()};
+if($('save'))$('save').onclick=()=>{sessionStorage.setItem('voxloom-token',$('token').value);$('token').value='';load()};
 $('sync').onclick=async()=>{try{const r=await api('/books/sync',{method:'POST'});msg('seen '+r.seen+', new '+r.new_books.length);load()}catch(e){msg(e.message)}};
 $('filter').onchange=load;load();setInterval(load,10000)})();"#;
 
@@ -52,7 +53,17 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/",
-            get(move || async move { ([(header::CONTENT_SECURITY_POLICY, csp)], Html(INDEX)) }),
+            get(move |State(state): State<AppState>| async move {
+                let controls = if state.auth_token.is_some() {
+                    r#"<label>API token <input id="token" type="password" autocomplete="off"></label><button id="save">Use token</button>"#
+                } else {
+                    ""
+                };
+                (
+                    [(header::CONTENT_SECURITY_POLICY, csp)],
+                    Html(INDEX.replace("<!--AUTH_CONTROLS-->", controls)),
+                )
+            }),
         )
         .route(
             "/ui.js",

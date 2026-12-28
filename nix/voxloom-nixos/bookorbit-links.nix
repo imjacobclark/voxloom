@@ -18,11 +18,10 @@ in
           (cfg.settings.source.kind or null) == "bookorbit"
           && cfg.settings ? audiobookshelf
           && lib.all (name: cfg.credentials ? ${name}) [
-            "api-token"
             "bookorbit-key"
             "abs-token"
           ];
-        message = "BookOrbit edition linking needs a BookOrbit source, Audiobookshelf target and the three API credentials.";
+        message = "BookOrbit edition linking needs a BookOrbit source, Audiobookshelf target and their API credentials.";
       }
     ];
     systemd.services.voxloom-bookorbit-links = {
@@ -41,11 +40,10 @@ in
         Group = cfg.group;
         PrivateTmp = true;
         NoNewPrivileges = true;
-        LoadCredential = map (name: "${name}:${cfg.credentials.${name}}") [
-          "api-token"
+        LoadCredential = map (name: "${name}:${cfg.credentials.${name}}") ([
           "bookorbit-key"
           "abs-token"
-        ];
+        ] ++ lib.optional (cfg.credentials ? api-token) "api-token");
         ExecStart = "${pkgs.python3}/bin/python3 ${../../tools/bookorbit-link-audiobooks.py}";
         TimeoutStartSec = "4h";
       };

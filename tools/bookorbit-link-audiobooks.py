@@ -26,9 +26,12 @@ class Api:
         self.token = token
 
     def open(self, path, data=None, method=None):
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
         return urllib.request.urlopen(urllib.request.Request(
             self.base + path, data=json.dumps(data).encode() if data is not None else None,
-            headers={"Authorization": "Bearer " + self.token, "Content-Type": "application/json"}, method=method,
+            headers=headers, method=method,
         ), timeout=120)
 
     def json(self, path, data=None, method=None):
@@ -158,7 +161,8 @@ def main():
     parser.add_argument("--recover-library", type=int, help="Reconcile existing ABS items by unique source title while Voxloom is offline")
     args = parser.parse_args()
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
-    voxloom = Api(os.environ["VOXLOOM_URL"], (credentials / "api-token").read_text().strip())
+    token_path = credentials / "api-token"
+    voxloom = Api(os.environ["VOXLOOM_URL"], token_path.read_text().strip() if token_path.exists() else None)
     books = Api(os.environ["BOOKORBIT_URL"], (credentials / "bookorbit-key").read_text().strip())
     abs_api = Api(os.environ["ABS_URL"], (credentials / "abs-token").read_text().strip())
     items = list(abs_items(abs_api, os.environ["ABS_LIBRARY_ID"]))
