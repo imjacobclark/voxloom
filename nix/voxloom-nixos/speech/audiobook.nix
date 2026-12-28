@@ -11,7 +11,7 @@ let
   source = pkgs.applyPatches {
     name = "ebook2audiobook-narration-source";
     src = audio.source;
-    patches = [ ./narration.patch ];
+    patches = [ ./narration.patch ./inference-timeout.patch ];
   };
   ebook = lib.getExe (
     pkgs.callPackage (audio.source + "/nix/package.nix") {
@@ -33,6 +33,8 @@ let
     export E2A_HOME=${lib.escapeShellArg audio.directory}
     export DO_NOT_TRACK=1
     output="$2"
+    device_file="$(${pkgs.coreutils}/bin/dirname "$output")/generation-device"
+    printf '%s\n' 'Waiting for converter' > "$device_file"
     # The workflow ID is stable for the job, including across device changes and
     # daemon restarts. E2A resumes completed sentences from its own session.
     session=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$output")")
@@ -82,6 +84,8 @@ let
     try_gpus() {
       for gpu in $(${gpuOrder} ${if fish.enable then "8192" else "0"}); do
         attempt=$(${pkgs.coreutils}/bin/mktemp -d "$output/gpu.XXXXXX")
+        device=$(${audio.nvidiaSmi} -i "$gpu" --query-gpu=name --format=csv,noheader | head -n 1) || device="CUDA"
+        printf '%s\n' "$device" > "$device_file"
         if CUDA_VISIBLE_DEVICES="$gpu" convert "$1" "$attempt" "$3" CUDA && has_audio "$attempt"; then
           return 0
         fi
@@ -91,6 +95,7 @@ let
     }
     if try_gpus "$1" "$2" "$3"; then exit 0; fi
     # The CPU still provides overflow when the GPU cannot fit the model.
+    printf '%s\n' 'CPU' > "$device_file"
     CUDA_VISIBLE_DEVICES="" convert "$1" "$output" "$3" CPU && has_audio "$output"
   '';
 in
@@ -124,7 +129,7 @@ in
           "{output_dir}"
           "{language3}"
         ];
-        timeout_secs = 172800;
+        timeout_secs = 604800;
       };
       ffprobe = "${pkgs.ffmpeg}/bin/ffprobe";
     };

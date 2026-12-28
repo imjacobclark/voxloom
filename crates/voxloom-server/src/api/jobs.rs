@@ -29,6 +29,8 @@ pub struct JobDto {
     pub max_attempts: u32,
     pub not_before: Option<DateTime<Utc>>,
     pub completed_stages: Vec<String>,
+    pub generation_progress: Option<String>,
+    pub generation_device: Option<String>,
     pub failure: Option<FailureDto>,
     pub cancel_requested: bool,
     pub created_at: DateTime<Utc>,
@@ -52,6 +54,8 @@ impl From<Job> for JobDto {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            generation_progress: None,
+            generation_device: None,
             failure: j.failure.map(|f| FailureDto {
                 stage: f.stage.to_string(),
                 message: f.message,
@@ -62,6 +66,22 @@ impl From<Job> for JobDto {
             updated_at: j.updated_at,
         }
     }
+}
+
+async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
+    let mut dto: JobDto = job.into();
+    if dto.state == "generating" {
+        let dir = s.work_dir.join(&dto.id);
+        dto.generation_progress = tokio::fs::read_to_string(dir.join("generation-progress"))
+            .await
+            .ok()
+            .map(|v| v.trim().to_owned());
+        dto.generation_device = tokio::fs::read_to_string(dir.join("generation-device"))
+            .await
+            .ok()
+            .map(|v| v.trim().to_owned());
+    }
+    dto
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -99,7 +119,11 @@ pub async fn list_jobs(
             offset: q.offset,
         })
         .await?;
-    Ok(Json(jobs.into_iter().map(Into::into).collect()))
+    let mut result = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        result.push(with_generation_status(&s, job).await);
+    }
+    Ok(Json(result))
 }
 
 fn id(raw: &str) -> Result<JobId, ApiError> {
@@ -113,7 +137,9 @@ pub async fn get_job(
     State(s): State<AppState>,
     Path(raw): Path<String>,
 ) -> Result<Json<JobDto>, ApiError> {
-    Ok(Json(s.jobs.get(&id(&raw)?).await?.into()))
+    Ok(Json(
+        with_generation_status(&s, s.jobs.get(&id(&raw)?).await?).await,
+    ))
 }
 
 /// Cancel a job. Running jobs stop at the next stage boundary (`cancel_requested` is set meanwhile).

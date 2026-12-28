@@ -360,8 +360,20 @@ async fn jobs_survive_a_crash_and_resume_from_checkpoint() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(marker.exists(), "generator never started");
+        let work = app.state.work_dir.join(&job);
+        tokio::fs::write(work.join("generation-progress"), "10%: 1/10")
+            .await
+            .unwrap();
+        tokio::fs::write(work.join("generation-device"), "CPU")
+            .await
+            .unwrap();
         let (_, j) = call(&router, "GET", &format!("/api/v1/jobs/{job}"), None).await;
         assert_eq!(j["state"], "generating");
+        assert_eq!(j["generation_progress"], "10%: 1/10");
+        assert_eq!(j["generation_device"], "CPU");
+        let (_, jobs) = call(&router, "GET", "/api/v1/jobs?state=generating", None).await;
+        assert_eq!(jobs[0]["generation_progress"], "10%: 1/10");
+        assert_eq!(jobs[0]["generation_device"], "CPU");
         // Crash: abort everything without any graceful shutdown.
         worker.abort();
         let _ = worker.await;

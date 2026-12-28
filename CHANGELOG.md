@@ -14,6 +14,7 @@ uses [Semantic Versioning](https://semver.org/).
 - NixOS module with systemd sandboxing; CI, security scanning and release workflows.
 - Optional Fish Audio S2 Pro GGUF speech service with NVIDIA GPU selection, CPU fallback, and synthetic reference voices for podcasts and audiobooks.
 - Optional reconciliation of published Audiobookshelf audiobooks into linked BookOrbit editions, including existing completed jobs.
+- Active job API includes reported generation progress and selected audiobook device for monitoring.
 
 ### Fixed
 - ebook2audiobook narration and chapter metadata clean up letter-spaced headings, internal pause markers, and explicitly marked title and cover pages.
@@ -21,3 +22,4 @@ uses [Semantic Versioning](https://semver.org/).
 - Hide API token controls on deployments that use unauthenticated loopback access.
 - Preserve audiobook synthesis sessions across retries and GPU/CPU fallback, wait for suitable GPU memory, and serialize access to the shared ebook2audiobook runtime.
 - Optional whole-book podcast source budgets sample excerpts in reading order across the book rather than sending a very large prompt. Log numeric generator progress during long-running commands.
+- Allow up to 48 hours for a native speech inference request and seven days for an audiobook conversion on slow local hardware.

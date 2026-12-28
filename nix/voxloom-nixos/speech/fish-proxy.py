@@ -13,6 +13,7 @@ CPU_PORT = PORT + 2
 GPU_MIN_FREE_MIB = 8192
 GPU_WAIT_SECONDS = 75
 GPU_IDLE_SECONDS = 60
+INFERENCE_TIMEOUT_SECONDS = 172800
 MAX_REQUEST_BYTES = 1024 * 1024
 generation_lock = threading.Lock()
 last_gpu_use = 0.0
@@ -46,7 +47,7 @@ def gpu_available():
 
 
 def upstream(port, method, path, body=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=INFERENCE_TIMEOUT_SECONDS if method == "POST" else 10)
     try:
         headers = {"Content-Type": "application/json"} if body is not None else {}
         connection.request(method, path, body=body, headers=headers)
@@ -127,7 +128,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 audio = subprocess.run(
                     [os.environ["FFMPEG"], "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "mp3", "pipe:1"],
-                    input=audio, capture_output=True, check=True, timeout=60,
+                    input=audio, capture_output=True, check=True, timeout=3600,
                 ).stdout
             except (OSError, subprocess.SubprocessError):
                 self.error(502, "Fish Audio MP3 conversion failed")

@@ -62,10 +62,10 @@ fn substitute(template: &str, vars: &[(&str, &str)]) -> String {
     s
 }
 
-async fn read_bounded<R: AsyncReadExt + Unpin>(mut r: R) -> Vec<u8> {
+async fn read_bounded<R: AsyncReadExt + Unpin>(mut r: R, progress_file: PathBuf) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = [0u8; 4096];
-    let mut last_progress = Instant::now();
+    let mut last_progress: Option<Instant> = None;
     while let Ok(n) = r.read(&mut buf).await {
         if n == 0 {
             break;
@@ -75,7 +75,7 @@ async fn read_bounded<R: AsyncReadExt + Unpin>(mut r: R) -> Vec<u8> {
             let cut = kept.len() - MAX_CAPTURE;
             kept.drain(..cut); // keep only the tail
         }
-        if last_progress.elapsed() >= Duration::from_secs(60) {
+        if last_progress.is_none_or(|last| last.elapsed() >= Duration::from_secs(60)) {
             // Log numeric progress only, never extracted text or spoken content.
             let capture = String::from_utf8_lossy(&kept);
             if let Some(progress) = capture
@@ -91,7 +91,8 @@ async fn read_bounded<R: AsyncReadExt + Unpin>(mut r: R) -> Vec<u8> {
                 })
             {
                 tracing::info!(progress, "generator progress");
-                last_progress = Instant::now();
+                let _ = tokio::fs::write(&progress_file, progress).await;
+                last_progress = Some(Instant::now());
             }
         }
     }
@@ -124,11 +125,11 @@ pub async fn run(
     let out = child
         .stdout
         .take()
-        .map(|o| tokio::spawn(read_bounded(o).in_current_span()));
+        .map(|o| tokio::spawn(read_bounded(o, cwd.join("generation-progress")).in_current_span()));
     let err = child
         .stderr
         .take()
-        .map(|e| tokio::spawn(read_bounded(e).in_current_span()));
+        .map(|e| tokio::spawn(read_bounded(e, cwd.join("generation-progress")).in_current_span()));
     let status =
         match tokio::time::timeout(Duration::from_secs(spec.timeout_secs), child.wait()).await {
             Ok(Ok(s)) => s,
@@ -287,6 +288,8 @@ impl MediaGenerator for CommandGenerator {
         // Write into a sibling directory and rename on success: output appears atomically or not at all.
         let partial = dir.join("output.partial");
         let done = dir.join("output");
+        let _ = tokio::fs::remove_file(dir.join("generation-progress")).await;
+        let _ = tokio::fs::remove_file(dir.join("generation-device")).await;
         let _ = tokio::fs::remove_dir_all(&partial).await;
         let _ = tokio::fs::remove_dir_all(&done).await;
         tokio::fs::create_dir_all(&partial)

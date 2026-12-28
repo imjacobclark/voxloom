@@ -455,6 +455,12 @@ impl MediaGenerator for OpenNotebookGenerator {
             .await
             .map_err(|e| StageError::retryable(e.to_string()))?;
         for (i, (name, path)) in inputs.iter().enumerate() {
+            let _ = tokio::fs::write(
+                dir.join("generation-progress"),
+                format!("Episode {} of {}", i + 1, inputs.len()),
+            )
+            .await;
+            let _ = tokio::fs::write(dir.join("generation-device"), "Auto (Notebook)").await;
             let text = tokio::fs::read_to_string(path)
                 .await
                 .map_err(|e| StageError::retryable(e.to_string()))?;

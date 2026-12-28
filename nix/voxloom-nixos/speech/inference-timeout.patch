@@ -1,0 +1,12 @@
+--- a/lib/classes/tts_engines/workers/audiocpp_worker.py
++++ b/lib/classes/tts_engines/workers/audiocpp_worker.py
+@@ -264,6 +264,9 @@
+         def post(path:str, body:dict, timeout:float)->bytes:
+             request = urllib.request.Request(base + path, data=json.dumps(body).encode('utf-8'), headers={'Content-Type': 'application/json'})
++            # Slow CPU inference may take hours; leave short control calls bounded.
++            if path in ('/v1/audio/transcriptions', '/v1/audio/speech', '/v1/tasks/run'):
++                timeout = max(timeout, 172800)
+             try:
+                 with opener.open(request, timeout=timeout) as r:
+                     return r.read()
+             except urllib.error.HTTPError as e:
