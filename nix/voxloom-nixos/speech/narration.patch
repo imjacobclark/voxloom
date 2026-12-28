@@ -14,7 +14,7 @@
 
      _walk(epubBook.toc or [])
      return titles
-@@ -1898,6 +1903,49 @@
+@@ -1898,6 +1903,51 @@
              removed += 1
      return removed
 
@@ -32,11 +32,13 @@
 +        if 'toc' in str(node.get('epub:type', '')).lower().split() or node.get('role') == 'doc-toc':
 +            node.decompose()
 +            removed += 1
-+    for heading in list(body.find_all(re.compile(r'^h[1-6]$'))):
++    for heading in list(body.find_all(re.compile(r'^(h[1-6]|p)$'))):
 +        if heading.decomposed or not is_contents_heading(heading.get_text(' ', strip=True)):
 +            continue
-+        level = int(heading.name[1])
++        level = int(heading.name[1]) if heading.name != 'p' else 6
 +        for sibling in list(heading.next_siblings):
++            if heading.name == 'p' and isinstance(sibling, Tag) and sibling.name not in {'ul', 'ol', 'nav'} and not re.search(r'(?:\.{2,}\s*\d+|\s\d{1,4})$', sibling.get_text(' ', strip=True)):
++                break
 +            if isinstance(sibling, Tag) and re.fullmatch(r'h[1-6]', sibling.name) and int(sibling.name[1]) <= level:
 +                break
 +            if isinstance(sibling, Tag):
@@ -64,7 +66,7 @@
  def get_blocks(session_id:str, epubBook:EpubBook)->list:
      try:
          msg = legends['msg_vocab_warning']
-@@ -1909,10 +1957,8 @@
+@@ -1909,10 +1959,8 @@
              # Get spine item IDs
              spine_ids = [item[0] for item in epubBook.spine]
              # Filter only spine documents (i.e., reading order)
@@ -77,7 +79,7 @@
              if not all_docs:
                  error = legends['error_no_document_body']
                  print(error)
-@@ -1988,7 +2034,12 @@
+@@ -1988,7 +2036,12 @@
                              error = legends['error_doc_extract'].format(doc=doc_idx + 1)
                              show_alert(session_id, {"type": "warning", "msg": error})
                              return []
@@ -91,7 +93,7 @@
              finally:
                  if stanza_nlp:
                      import gc, torch
-@@ -2008,7 +2059,7 @@
+@@ -2008,7 +2061,7 @@
                  error = legends['error_no_blocks_found']
                  print(error)
                  return []
@@ -100,7 +102,7 @@
          return []
      except Exception as e:
          error = legends['error_main_content'].format(e=e)
-@@ -2036,6 +2087,19 @@
+@@ -2036,6 +2089,19 @@
      models_used(lang_dir)
      return nlp
 
@@ -120,7 +122,7 @@
  def filter_blocks(session_id:str, idx:int, doc:EpubHtml, stanza_nlp:Pipeline, is_num2words_compat:bool, non_text_filter:NonTextFilter, zf:zipfile.ZipFile=None, zip_names:set=None, zip_basenames:dict=None, note_targets:dict|None=None, known_words:set|None=None, title_romans:set|None=None, known_abbrs:set|None=None)->str|None:
 
      def _tuple_row(node:Any, last_text_char:str|None=None, in_heading:bool=False)->Generator[tuple[str, Any], None, None]|None:
-@@ -2057,14 +2121,13 @@
+@@ -2057,14 +2123,13 @@
                      name = child.name.lower()
                      if name in heading_tags:
                          # Process heading tag and all its children as heading content
@@ -138,7 +140,7 @@
                              # After finishing the heading, yield a pause marker
                              yield ('pause', sml_token("pause"))
                              last_text_char = title[-1]
-@@ -2111,7 +2174,7 @@
+@@ -2111,7 +2176,7 @@
          session = context.get_session(session_id)
          if session and session.get('id', False):
              lang, lang_iso1, tts_engine = session['language'], session['language_iso1'], session['tts_engine']
@@ -147,7 +149,7 @@
              # li: list items are lines of their own, not one run-on sentence
              break_tags = ['br', 'p', 'span', 'li']
              pause_tags = ['div']
-@@ -2124,6 +2187,17 @@
+@@ -2124,6 +2189,24 @@
                  msg = legends['msg_no_body_skip']
                  print(msg)
                  return ''
@@ -157,6 +159,13 @@
 +            if stem in {'toc', 'contents', 'tableofcontents', 'contentspage', 'nav'}:
 +                return ''
 +            headings = body.find_all(['h1', 'h2'])
++            first_block = body.find(['h1', 'h2', 'p'])
++            if first_block and first_block.name == 'p' and is_contents_heading(first_block.get_text(' ', strip=True)) and not headings:
++                # Unmarked printed contents pages usually end entries in page numbers.
++                lines = [s.strip() for s in body.stripped_strings if s.strip()]
++                entries = [line for line in lines[1:] if re.search(r'(?:\.{2,}\s*\d+|\s\d{1,4})$', line)]
++                if len(entries) >= 2 and len(entries) * 2 >= len(lines) - 1:
++                    return ''
 +            if len(headings) == 1 and is_contents_heading(headings[0].get_text(' ', strip=True)):
 +                # A dedicated contents page may use plain paragraphs and page numbers rather than links.
 +                return ''
@@ -165,7 +174,7 @@
              # Skip known non-chapter types
              epub_type = body.get('epub:type', '').lower()
              if not epub_type:
-@@ -2141,7 +2215,7 @@
+@@ -2141,7 +2224,7 @@
                  return ''
              # whole doc declared as notes (body only, a trailing notes <section> must not skip its chapter)
              body_type = f"{body.get('epub:type', '')} {body.get('role', '')}".lower()
@@ -174,7 +183,7 @@
                  msg = legends['msg_no_body_part_skip']
                  print(msg)
                  return ''
-@@ -2163,6 +2237,7 @@
+@@ -2163,6 +2246,7 @@
              had_text = bool(body.get_text(strip=True))
              notes_removed = remove_footnotes(soup, note_targets)
              lists_removed = remove_nav_lists(soup)
@@ -182,7 +191,7 @@
              if had_text:
                  has_prose = any(s.strip() for s in body.find_all(string=True) if not s.find_parent(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']))
                  # notes-only or contents-only doc: nothing left, or only its headings ("Notes", "Contents", "Chapter 1"...)
-@@ -5507,7 +5582,9 @@
+@@ -5507,7 +5591,9 @@
  def sanitize_meta_chapter_title(title:str, max_bytes:int=140)->str:
      # avoid None and embedded NULs which some muxers accidentally keep
      title = (title or '').replace('\x00', '')
