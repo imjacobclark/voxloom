@@ -168,6 +168,15 @@ in
             ffprobe -v error "${voices}/$voice.partial.wav"
             mv "${voices}/$voice.partial.wav" "${voices}/$voice.wav"
           fi
+          # Kokoro streams WAV with an unknown RIFF data length. audio.cpp
+          # requires a complete PCM WAV header, even for existing references.
+          if [ ! -e "${voices}/$voice.pcm-v1" ]; then
+            ffmpeg -nostdin -v error -y -i "${voices}/$voice.wav" \
+              -ac 1 -ar 24000 -c:a pcm_s16le "${voices}/$voice.normalized.wav"
+            ffprobe -v error "${voices}/$voice.normalized.wav"
+            mv "${voices}/$voice.normalized.wav" "${voices}/$voice.wav"
+            touch "${voices}/$voice.pcm-v1"
+          fi
         done
       '';
     };
