@@ -14,7 +14,7 @@ from open_notebook.podcasts.models import EpisodeProfile, SpeakerProfile
 FORMATS = {
     'deep_dive': (8, '25–40 minutes. Develop the central question in chapter order, connect evidence and counterarguments, then synthesize.'),
     'technical': (9, '20–40 minutes. Start with a concrete problem, explain prerequisites, work through examples and technical trade-offs in source order. Make formulas and code intelligible aloud.'),
-    'chapter_companion': (5, '10–20 minutes. Teach only the selected chapter in its original order; relate its concepts to the book without inventing material.'),
+    'chapter_companion': (5, '10–20 minutes. Teach only the selected chapter in its original order; relate its concepts to the source without inventing material.'),
     'debate': (7, '15–30 minutes. Present competing source-supported arguments fairly, challenge evidence and conclude with unresolved questions.'),
     'documentary': (9, '25–45 minutes. Use chronological or causal storytelling, a strong opening question, concrete scenes supported by evidence, and a satisfying conclusion.'),
     'fiction': (7, '20–30 minutes. Discuss plot, characters, structure and themes in narrative order, distinguishing interpretation from events.'),

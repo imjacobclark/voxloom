@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
-use voxloom_core::domain::catalogue::{Book, BookId, SourceName};
+use voxloom_core::domain::catalogue::{Book, BookId};
 use voxloom_core::domain::workflow::JobKind;
 use voxloom_core::errors::StageError;
 use voxloom_core::ports::{BookSource, MediaGenerator, StageContext};
@@ -613,9 +613,7 @@ impl NotebookLibrary {
 
     /// Backfill all ebooks in the source library, even those with existing audiobooks.
     pub async fn sync_all(&self) -> Result<(), StageError> {
-        let source_name = SourceName::new(self.source.name())
-            .map_err(|e| StageError::permanent(e.to_string()))?;
-        for found in self.source.discover_for_notebooks().await? {
+        for (source_name, found) in self.source.discover_sources(true).await? {
             let book = Book {
                 id: BookId::new(),
                 source: source_name.clone(),

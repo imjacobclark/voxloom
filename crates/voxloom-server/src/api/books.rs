@@ -21,6 +21,8 @@ pub struct BookDto {
     pub authors: Vec<String>,
     pub language: Option<String>,
     pub discovered_at: DateTime<Utc>,
+    pub content_url: Option<String>,
+    pub linkding_url: Option<String>,
     pub bookorbit_url: Option<String>,
     pub notebook_url: Option<String>,
     pub notebook_source_url: Option<String>,
@@ -36,6 +38,8 @@ impl From<Book> for BookDto {
             authors: b.authors,
             language: b.language,
             discovered_at: b.discovered_at,
+            content_url: None,
+            linkding_url: None,
             bookorbit_url: None,
             notebook_url: None,
             notebook_source_url: None,
@@ -48,7 +52,21 @@ async fn with_notebook(s: &AppState, book: Book) -> BookDto {
         Some(library) => library.cached_link(&book).await,
         None => None,
     };
+    let article = if book.source.as_str() == "linkding" {
+        book.file_ref.as_deref().and_then(|raw| {
+            serde_json::from_str::<voxloom_adapters::content_sources::LinkdingArticle>(raw).ok()
+        })
+    } else {
+        None
+    };
     let mut dto = BookDto::from(book);
+    if let (Some(article), Some(base)) = (article, &s.linkding_public) {
+        dto.content_url = Some(article.url);
+        dto.linkding_url = Some(
+            voxloom_adapters::url_guard::join(base, &format!("/bookmarks/{}/edit", article.id))
+                .to_string(),
+        );
+    }
     if let Some((name, base)) = &s.bookorbit_public {
         if dto.source == *name {
             if let Some((_, id)) = dto.external_id.split_once(':') {

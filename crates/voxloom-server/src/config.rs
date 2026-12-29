@@ -23,6 +23,7 @@ pub struct Config {
     #[serde(default)]
     pub worker: WorkerConfig,
     pub source: SourceConfig,
+    pub linkding: Option<LinkdingConfig>,
     pub audiobookshelf: Option<AudiobookshelfConfig>,
     pub notebook_library: Option<NotebookLibraryConfig>,
     #[serde(default)]
@@ -163,6 +164,12 @@ pub enum SourceConfig {
         #[serde(default = "yes")]
         skip_if_audiobook: bool,
     },
+}
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkdingConfig {
+    pub directory: PathBuf,
+    pub public_base_url: String,
 }
 fn default_source_name() -> String {
     "library".into()
@@ -409,6 +416,21 @@ impl Config {
                 if voxloom_core::domain::catalogue::SourceName::new(name).is_err() {
                     problems.push("source.name must be a lowercase slug".into());
                 }
+            }
+        }
+        if let Some(linkding) = &self.linkding {
+            if !linkding.directory.is_absolute()
+                || validate_endpoint(&linkding.public_base_url).is_err()
+            {
+                problems.push(
+                    "linkding requires an absolute export directory and a valid public URL".into(),
+                );
+            }
+            let primary_name = match &self.source {
+                SourceConfig::Folder { name, .. } | SourceConfig::Bookorbit { name, .. } => name,
+            };
+            if primary_name == "linkding" {
+                problems.push("the primary source must have a different name from linkding".into());
             }
         }
         if let Some(a) = &self.audiobookshelf {

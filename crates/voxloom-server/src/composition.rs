@@ -8,6 +8,7 @@ use tokio::sync::Notify;
 use url::Url;
 use voxloom_adapters::audiobookshelf::{AbsTarget, AudiobookshelfPublisher};
 use voxloom_adapters::bookorbit::BookOrbitSource;
+use voxloom_adapters::content_sources::{CompositeSource, LinkdingSource};
 use voxloom_adapters::folder_source::FolderSource;
 use voxloom_adapters::open_notebook::{
     LinkedGenerator, NotebookLibrary, OpenNotebookConfig, OpenNotebookGenerator,
@@ -183,6 +184,26 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         }
     };
     SourceName::new(source.name()).map_err(|e| BuildError::from(("source name", e)))?;
+
+    let source: Arc<dyn BookSource> = if let Some(linkding) = &config.linkding {
+        info.push(ProviderInfo {
+            name: "linkding".into(),
+            kind: "linkding".into(),
+            endpoint: linkding.public_base_url.clone(),
+        });
+        Arc::new(CompositeSource {
+            sources: vec![
+                source,
+                Arc::new(LinkdingSource {
+                    name: "linkding".into(),
+                    directory: linkding.directory.clone(),
+                    max_bytes,
+                }),
+            ],
+        })
+    } else {
+        source
+    };
 
     // Generators.
     let extractor = TextExtractor {
@@ -404,6 +425,11 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
     };
     let state = AppState {
         bookorbit_public,
+        linkding_public: config
+            .linkding
+            .as_ref()
+            .map(|linkding| url(&linkding.public_base_url))
+            .transpose()?,
         notebook_library,
         jobs: service.clone(),
         sync: SyncService {

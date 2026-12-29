@@ -757,7 +757,7 @@ impl MediaGenerator for OpenNotebookGenerator {
                     .unwrap_or_else(|| format!("Chapter {}", i + 1));
                 format!("{} — {chapter}", ctx.book.title.as_str())
             } else {
-                format!("{} — Book discussion", ctx.book.title.as_str())
+                format!("{} — Discussion", ctx.book.title.as_str())
             };
             episode_metadata.push(PodcastEpisodeMetadata {
                 filename: fname,

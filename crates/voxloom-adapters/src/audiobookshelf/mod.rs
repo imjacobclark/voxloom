@@ -246,7 +246,7 @@ impl AudiobookshelfPublisher {
                 &format!("/api/podcasts/{item_id}/episode/{episode_id}"),
                 &json!({
                     "title": episode.title,
-                    "subtitle": "Voxloom book discussion",
+                    "subtitle": "Voxloom content discussion",
                     "description": show_notes(ctx.book.title.as_str(), &episode.topics, ctx.checkpoint.get("notebook_url")),
                     "episode": (index + 1).to_string(),
                     "episodeType": "full",
