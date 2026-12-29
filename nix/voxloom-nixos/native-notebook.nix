@@ -45,11 +45,12 @@ in {
   };
   config = lib.mkIf cfg.enable {
     services.voxloom.settings.extraction.chapter_extractor = toString chapterExtractor;
+    systemd.tmpfiles.rules = lib.optional (cfg.originalCue != null) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
     virtualisation.oci-containers.containers.${cfg.containerName} = {
       volumes = (map (file: "${overlay}/${file}:/app/${file}:ro") files) ++ [
         "${overlay}/podcast_creator/nodes.py:/app/.venv/lib/python3.12/site-packages/podcast_creator/nodes.py:ro"
-      ] ++ lib.optional (cfg.originalCue != null) "${cfg.originalCue}:/app/voxloom-original-cue.wav:ro";
-      environment = { VOXLOOM_VERIFY_AUDIO = if config.services.voxloom.fishAudio.qualityCheck then "1" else "0"; } // lib.optionalAttrs (cfg.originalCue != null) { VOXLOOM_ORIGINAL_CUE = "/app/voxloom-original-cue.wav"; };
+      ] ++ lib.optional (cfg.originalCue != null) "${builtins.dirOf cfg.originalCue}:/app/voxloom-production-assets:ro";
+      environment = { VOXLOOM_VERIFY_AUDIO = if config.services.voxloom.fishAudio.qualityCheck then "1" else "0"; } // lib.optionalAttrs (cfg.originalCue != null) { VOXLOOM_ORIGINAL_CUE = "/app/voxloom-production-assets/${builtins.baseNameOf cfg.originalCue}"; };
     };
   };
 }
