@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use crate::domain::{
-    catalogue::{Book, BookId, DiscoveredBook, SourceName},
+    catalogue::{Book, BookId, DiscoveredBook},
     configuration::{Profile, ProfileId},
     media::{MediaItem, PublishedMedia},
     workflow::{Checkpoint, Job, JobId, JobKind, JobState},
@@ -77,21 +77,7 @@ pub trait BookSource: Send + Sync {
     async fn discover_for_notebooks(&self) -> Result<Vec<DiscoveredBook>, StageError> {
         self.discover().await
     }
-    /// Discover content with its real source identity, including when several sources are configured.
-    async fn discover_sources(
-        &self,
-        include_existing_audio: bool,
-    ) -> Result<Vec<(SourceName, DiscoveredBook)>, StageError> {
-        let name =
-            SourceName::new(self.name()).map_err(|e| StageError::permanent(e.to_string()))?;
-        let items = if include_existing_audio {
-            self.discover_for_notebooks().await?
-        } else {
-            self.discover().await?
-        };
-        Ok(items.into_iter().map(|item| (name.clone(), item)).collect())
-    }
-    /// Copy the content into `dest_dir` and return the file name created inside it.
+    /// Copy the ebook into `dest_dir` and return the file name created inside it.
     async fn fetch(&self, book: &Book, dest_dir: &Path) -> Result<String, StageError>;
 }
 

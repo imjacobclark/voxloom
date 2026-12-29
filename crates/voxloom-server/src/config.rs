@@ -426,11 +426,8 @@ impl Config {
                     "linkding requires an absolute export directory and a valid public URL".into(),
                 );
             }
-            let primary_name = match &self.source {
-                SourceConfig::Folder { name, .. } | SourceConfig::Bookorbit { name, .. } => name,
-            };
-            if primary_name == "linkding" {
-                problems.push("the primary source must have a different name from linkding".into());
+            if !matches!(self.source, SourceConfig::Bookorbit { .. }) {
+                problems.push("Linkding EPUB imports require a BookOrbit source".into());
             }
         }
         if let Some(a) = &self.audiobookshelf {

@@ -47,33 +47,51 @@ impl From<Book> for BookDto {
     }
 }
 
-async fn with_notebook(s: &AppState, book: Book) -> BookDto {
+#[derive(Deserialize)]
+struct ImportedArticle {
+    id: u64,
+    book_id: u64,
+    library_id: u64,
+    url: String,
+}
+
+async fn imported_articles(s: &AppState) -> Vec<ImportedArticle> {
+    if let Some((path, _)) = &s.linkding_public {
+        if let Ok(raw) = tokio::fs::read(path).await {
+            return serde_json::from_slice(&raw).unwrap_or_default();
+        }
+    }
+    Vec::new()
+}
+
+async fn with_notebook(s: &AppState, book: Book, articles: &[ImportedArticle]) -> BookDto {
     let link = match &s.notebook_library {
         Some(library) => library.cached_link(&book).await,
         None => None,
     };
-    let article = if book.source.as_str() == "linkding" {
-        book.file_ref.as_deref().and_then(|raw| {
-            serde_json::from_str::<voxloom_adapters::content_sources::LinkdingArticle>(raw).ok()
-        })
-    } else {
-        None
-    };
     let mut dto = BookDto::from(book);
-    if let (Some(article), Some(base)) = (article, &s.linkding_public) {
-        dto.content_url = Some(article.url);
-        dto.linkding_url = Some(
-            voxloom_adapters::url_guard::join(base, &format!("/bookmarks/{}/edit", article.id))
-                .to_string(),
-        );
-    }
     if let Some((name, base)) = &s.bookorbit_public {
         if dto.source == *name {
-            if let Some((_, id)) = dto.external_id.split_once(':') {
+            if let Some((library, id)) = dto.external_id.split_once(':') {
                 if id.parse::<u64>().is_ok() {
                     dto.bookorbit_url = Some(
                         voxloom_adapters::url_guard::join(base, &format!("/book/{id}")).to_string(),
                     );
+                    if let Some((_, linkding_base)) = &s.linkding_public {
+                        if let Some(article) = articles.iter().find(|article| {
+                            Some(article.book_id) == id.parse().ok()
+                                && Some(article.library_id) == library.parse().ok()
+                        }) {
+                            dto.content_url = Some(article.url.clone());
+                            dto.linkding_url = Some(
+                                voxloom_adapters::url_guard::join(
+                                    linkding_base,
+                                    &format!("/bookmarks/{}/edit", article.id),
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -101,9 +119,10 @@ pub async fn list_books(
         .books
         .list(p.limit.unwrap_or(50), p.offset.unwrap_or(0))
         .await?;
+    let articles = imported_articles(&s).await;
     let mut result = Vec::with_capacity(books.len());
     for book in books {
-        result.push(with_notebook(&s, book).await);
+        result.push(with_notebook(&s, book, &articles).await);
     }
     Ok(Json(result))
 }
@@ -125,7 +144,9 @@ pub async fn get_book(
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "book not found"))?;
-    Ok(Json(with_notebook(&s, b).await))
+    Ok(Json(
+        with_notebook(&s, b, &imported_articles(&s).await).await,
+    ))
 }
 
 #[derive(Serialize, ToSchema)]

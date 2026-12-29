@@ -32,26 +32,27 @@ impl SyncService {
     async fn sync_catalogue(&self, include_existing_audio: bool) -> Result<SyncReport, CoreError> {
         let eligible = self
             .source
-            .discover_sources(false)
+            .discover()
             .await
             .map_err(|e| CoreError::Source(e.message))?;
         let audio_ids: std::collections::HashSet<_> = eligible
             .iter()
-            .map(|(source, book)| (source.clone(), book.external_id.clone()))
+            .map(|book| book.external_id.clone())
             .collect();
         let discovered = if include_existing_audio {
             self.source
-                .discover_sources(true)
+                .discover_for_notebooks()
                 .await
                 .map_err(|e| CoreError::Source(e.message))?
         } else {
             eligible
         };
+        let source = crate::domain::catalogue::SourceName::new(self.source.name())?;
         let mut report = SyncReport {
             seen: discovered.len(),
             ..Default::default()
         };
-        for (source, d) in discovered {
+        for d in discovered {
             let book = Book {
                 id: BookId::new(),
                 source: source.clone(),
@@ -66,7 +67,7 @@ impl SyncService {
             let (stored, created) = self.books.upsert(&book).await?;
             if created {
                 report.new_books.push(stored.id);
-                if audio_ids.contains(&(stored.source.clone(), stored.external_id.clone())) {
+                if audio_ids.contains(&stored.external_id) {
                     report.new_audiobook_books.push(stored.id);
                 }
             }

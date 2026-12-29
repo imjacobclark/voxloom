@@ -11,14 +11,17 @@ let
       ${browserPython}/bin/python3 ${../../tools/scrape-linkding-content.py}
   '';
 in {
-  options.services.voxloom.linkdingExport.enable = lib.mkEnableOption "render saved Linkding URLs in Firefox and ingest the content";
+  options.services.voxloom.linkdingExport.enable = lib.mkEnableOption "render Linkding URLs in Firefox and import EPUBs into BookOrbit";
   config = lib.mkIf (cfg.enable && linkding.enable) {
     assertions = [{
-      assertion = config.services.linkding.enable && cfg.settings ? linkding;
-      message = "Voxloom Linkding export requires Linkding and a configured content export directory.";
+      assertion = config.services.linkding.enable && cfg.settings ? linkding
+        && (cfg.settings.source.kind or null) == "bookorbit"
+        && (cfg.settings.source.library_ids or [ ]) != [ ]
+        && cfg.credentials ? bookorbit-key;
+      message = "Voxloom Linkding export requires Linkding, a BookOrbit library and its API credential.";
     }];
     systemd.tmpfiles.rules = [
-      "d ${cfg.settings.linkding.directory} 2750 linkding ${cfg.group} -"
+      "d ${cfg.settings.linkding.directory} 2770 linkding ${cfg.group} -"
     ];
     systemd.services.voxloom-linkding-export = {
       description = "Render Linkding bookmarks in Firefox for Voxloom";
@@ -47,6 +50,38 @@ in {
         OnBootSec = "30s";
         OnUnitInactiveSec = "5min";
         Unit = "voxloom-linkding-export.service";
+      };
+    };
+    systemd.services.voxloom-linkding-bookorbit-import = {
+      description = "Package rendered Linkding pages as EPUBs and import into BookOrbit";
+      after = [ "voxloom.service" ];
+      unitConfig.RequiresMountsFor = cfg.settings.linkding.directory;
+      environment = {
+        VOXLOOM_LINKDING_EXPORT = cfg.settings.linkding.directory;
+        BOOKORBIT_URL = cfg.settings.source.base_url;
+        BOOKORBIT_LIBRARY_ID = toString (builtins.head cfg.settings.source.library_ids);
+        CURL = lib.getExe pkgs.curl;
+      };
+      serviceConfig = {
+        Type = "oneshot";
+        User = cfg.user;
+        Group = cfg.group;
+        UMask = "0027";
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        ProtectSystem = "strict";
+        ReadWritePaths = [ cfg.settings.linkding.directory ];
+        LoadCredential = [ "bookorbit-key:${cfg.credentials.bookorbit-key}" ];
+        ExecStart = "${pkgs.python3}/bin/python3 ${../../tools/import-linkding-epubs.py}";
+        TimeoutStartSec = "infinity";
+      };
+    };
+    systemd.timers.voxloom-linkding-bookorbit-import = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "45s";
+        OnUnitInactiveSec = "1min";
+        Unit = "voxloom-linkding-bookorbit-import.service";
       };
     };
   };
