@@ -30,7 +30,7 @@ def new_file(path, content):
 edit('open_notebook/domain/notebook.py', [
     ('    description: str\n    archived:', '    description: str\n    voxloom_identity: Optional[str] = None\n    archived:'),
     ('    last_viewed_at: Optional[datetime] = None\n    command:', '    last_viewed_at: Optional[datetime] = None\n    embedding_command_id: Optional[str] = None\n    command:'),
-    ('        command_id_str = str(command_id)\n        logger.info(\n            f"Embed source job submitted', '        command_id_str = str(command_id)\n        await repo_query("UPDATE $id SET embedding_command_id = $command", {"id": ensure_record_id(self.id), "command": command_id_str})\n        self.embedding_command_id = command_id_str\n        logger.info(\n            f"Embed source job submitted'),
+    ('            command_id_str = str(command_id)\n            logger.info(\n                f"Embed source job submitted', '            command_id_str = str(command_id)\n            await repo_query("UPDATE $id SET embedding_command_id = $command", {"id": ensure_record_id(self.id), "command": command_id_str})\n            self.embedding_command_id = command_id_str\n            logger.info(\n                f"Embed source job submitted'),
 ])
 edit('api/models.py', [
     ('class NotebookCreate(BaseModel):', 'class NotebookCreate(BaseModel):\n    voxloom_identity: Optional[str] = None'),
@@ -54,8 +54,8 @@ edit('api/routers/sources.py', [
     ('            processing_info=processing_info,\n            # Notebook associations', '            processing_info=processing_info,\n            embedding_command_id=source.embedding_command_id,\n            embedding_status=embed_state,\n            # Notebook associations'),
 ])
 edit('open_notebook/database/async_migrate.py', [
-    ('            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),', '            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/30.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/31.surrealql"),'),
-    ('                "open_notebook/database/migrations/29_down.surrealql"\n            ),', '                "open_notebook/database/migrations/29_down.surrealql"\n            ),\n            AsyncMigration.from_file("open_notebook/database/migrations/30_down.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/31_down.surrealql"),'),
+    ('            AsyncMigration.from_file("open_notebook/database/migrations/28.surrealql"),', '            AsyncMigration.from_file("open_notebook/database/migrations/28.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/30.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/31.surrealql"),'),
+    ('                "open_notebook/database/migrations/28_down.surrealql"\n            ),', '                "open_notebook/database/migrations/28_down.surrealql"\n            ),\n            AsyncMigration.from_file("open_notebook/database/migrations/29_down.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/30_down.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/31_down.surrealql"),'),
 ])
 new_file('open_notebook/database/migrations/30.surrealql', '''DEFINE FIELD IF NOT EXISTS embedding_command_id ON TABLE source TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS production ON TABLE episode FLEXIBLE TYPE option<object>;

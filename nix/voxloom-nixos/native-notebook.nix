@@ -1,7 +1,15 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.voxloom.nativeNotebook;
+  # The deployed image is Open Notebook 1.16.0. Overlay only its matching source.
   upstream = pkgs.fetchFromGitHub {
+    owner = "lfnovo";
+    repo = "open-notebook";
+    rev = "556f25b4ee6b84352105ab22d2cef45077a442db";
+    hash = "sha256-0abc4Rm/dmNBPhVHFXzh1owqsthpPFQ7sXcQQTifEb0=";
+  };
+  # Preserve upstream migration numbering before adding extension fields.
+  upstreamMigration29 = pkgs.fetchFromGitHub {
     owner = "lfnovo";
     repo = "open-notebook";
     rev = "c6e5d265ddec1db2958460f6abc0d39758615f8f";
@@ -14,6 +22,7 @@ let
   overlay = pkgs.runCommand "voxloom-native-notebook-production" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir -p "$out"
     python3 ${../../tools/open-notebook-production.py} ${upstream} "$out"
+    cp ${upstreamMigration29}/open_notebook/database/migrations/29{,_down}.surrealql "$out/open_notebook/database/migrations/"
     python3 -m zipfile -e ${creator} creator
     python3 ${../../tools/podcast-creator-production.py} creator "$out"
     cp ${../../tools/voxloom-notebook-production.py} "$out/open_notebook/voxloom_production.py"
@@ -29,6 +38,8 @@ let
     "api/routers/notebooks.py"
     "api/routers/sources.py"
     "open_notebook/database/async_migrate.py"
+    "open_notebook/database/migrations/29.surrealql"
+    "open_notebook/database/migrations/29_down.surrealql"
     "open_notebook/database/migrations/30.surrealql"
     "open_notebook/database/migrations/30_down.surrealql"
     "open_notebook/database/migrations/31.surrealql"
