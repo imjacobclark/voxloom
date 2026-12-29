@@ -80,6 +80,7 @@ edit('open_notebook/podcasts/models.py', [
     ('    content: str = Field(..., description="Source content")', '    content: str = Field(..., description="Source content")\n    production: Optional[Dict[str, Any]] = None'),
 ])
 edit('commands/podcast_commands.py', [
+    ('from typing import Optional', 'from typing import Any, Dict, Optional'),
     ('    briefing_suffix: Optional[str] = None\n\n\nclass PodcastGenerationOutput', '    briefing_suffix: Optional[str] = None\n    production: Optional[Dict[str, Any]] = None\n\n\nclass PodcastGenerationOutput'),
     ('            content=input_data.content,\n            audio_file=None,', '            content=input_data.content,\n            production=input_data.production,\n            audio_file=None,'),
     ('        raw_audio_path = result.get("final_output_file_path") if result else None', '''        raw_audio_path = result.get("final_output_file_path") if result else None
