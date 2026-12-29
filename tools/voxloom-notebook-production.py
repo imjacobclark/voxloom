@@ -49,6 +49,8 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
     if any(s not in sources for s in source_ids) or any(n not in notes for n in note_ids) or any(s not in source_ids for s in external_ids):
         raise InvalidInputError('Production sources and notes must belong to its notebook')
     for source_id in source_ids:
+        if source_id in external_ids:
+            continue  # The retrieved text is already available; embeddings can finish asynchronously.
         status = await embedding_status(sources[source_id].embedding_command_id)
         if status not in (None, 'completed') or not await sources[source_id].get_embedded_chunks():
             raise InvalidInputError('Production source must be indexed before podcast generation')

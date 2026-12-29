@@ -426,7 +426,10 @@ impl NotebookLibrary {
                     .ok()
                     .flatten()
                     .is_some_and(|source| {
-                        source.ready()
+                        source
+                            .full_text
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty())
                             && source
                                 .notebooks
                                 .as_ref()
@@ -495,12 +498,12 @@ impl NotebookLibrary {
             request = request.bearer_auth(key.expose());
         }
         let sources: Vec<Source> = self.send(request).await?;
-        let index_deadline = Instant::now() + Duration::from_secs(600);
+        let source_deadline = Instant::now() + Duration::from_secs(120);
         for (index, article) in articles.iter().enumerate() {
             let _ = tokio::fs::write(
                 progress,
                 format!(
-                    "Indexing independent web source {} of {}",
+                    "Attaching independent web source {} of {}",
                     index + 1,
                     articles.len()
                 ),
@@ -529,30 +532,55 @@ impl NotebookLibrary {
                         "{marker}\nRetrieved: {}\nSearch query: {}\n\n{}",
                         article.retrieved_at, article.query, article.text
                     );
-                    let created: Source = self.send(self.request(Method::POST, "/api/sources").json(&json!({
-                        "type":"text", "title":article.title, "content":content, "notebooks":[link.notebook_id],
-                        "embed":true, "async_processing":true
-                    }))).await?;
+                    let form = Form::new()
+                        .text("type", "text")
+                        .text("title", article.title.clone())
+                        .text("content", content)
+                        .text("notebooks", json!([link.notebook_id]).to_string())
+                        .text("embed", "true")
+                        .text("async_processing", "true");
+                    let created: Source = self
+                        .send(self.request(Method::POST, "/api/sources").multipart(form))
+                        .await?;
                     created.id
                 }
             };
             link.external_source_refs
                 .insert(article.url.clone(), id.clone());
             self.save_link(book, link).await?;
-            match tokio::time::timeout(
-                index_deadline.saturating_duration_since(Instant::now()),
-                self.wait_for_source(&id),
-            )
-            .await
-            {
-                Ok(Ok(_)) => {
+            let available = loop {
+                if self
+                    .get_source(&id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|source| {
+                        source
+                            .full_text
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                            && source
+                                .notebooks
+                                .as_ref()
+                                .is_some_and(|ids| ids.contains(&link.notebook_id))
+                    })
+                {
+                    break true;
+                }
+                if Instant::now() >= source_deadline {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            };
+            match available {
+                true => {
                     if !link.external_source_ids.contains(&id) {
                         link.external_source_ids.push(id);
                         self.save_link(book, link).await?;
                     }
                 }
                 _ => {
-                    tracing::warn!(source = %id, "Supplementary source was not searchable in time")
+                    tracing::warn!(source = %id, "Supplementary source text was not available in time")
                 }
             }
         }
@@ -617,6 +645,7 @@ impl NotebookLibrary {
     async fn get_source(&self, id: &str) -> Result<Option<Source>, StageError> {
         let response = self
             .request(Method::GET, &format!("/api/sources/{id}"))
+            .timeout(Duration::from_secs(30))
             .send()
             .await
             .map_err(|_| error("Open Notebook source lookup failed"))?;
