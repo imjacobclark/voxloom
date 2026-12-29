@@ -1,8 +1,10 @@
 --- a/lib/classes/tts_engines/audiocpp.py
 +++ b/lib/classes/tts_engines/audiocpp.py
-@@ -87,6 +87,12 @@
+@@ -87,6 +87,14 @@
              # holding this family (in this language) and, for a built-in voice engine, the VC model's ---
              min_version = max(self.family_cfg['min_version'], self.family_cfg['min_version_by_language'].get(self.language, '0.0'), self.vc_cfg.get('min_version', '0.0') if vc_files else '0.0', key=VoiceConversion.version)
++            if os.environ.get('VOXLOOM_REQUIRE_CUDA') == '1':
++                os.environ['CUDA_VISIBLE_DEVICES'] = os.environ['VOXLOOM_GPU_UUID']
              attempts, gpu_wanted = VoiceConversion.packages(self.session['device'], tts_engine, min_version=min_version)
 +            if os.environ.get('VOXLOOM_REQUIRE_CUDA') == '1':
 +                # CUDA_VISIBLE_DEVICES selects the reserved GPU. Do not select

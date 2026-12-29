@@ -63,6 +63,7 @@ struct FileRef {
     format: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct BookOrbitSource {
     name: String,
     base: Url,
@@ -146,6 +147,12 @@ fn status_err(s: reqwest::StatusCode) -> StageError {
 impl BookSource for BookOrbitSource {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    async fn discover_for_notebooks(&self) -> Result<Vec<DiscoveredBook>, StageError> {
+        let mut all_ebooks = self.clone();
+        all_ebooks.skip_if_audiobook = false;
+        all_ebooks.discover().await
     }
 
     async fn discover(&self) -> Result<Vec<DiscoveredBook>, StageError> {

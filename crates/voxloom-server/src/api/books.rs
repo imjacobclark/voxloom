@@ -21,6 +21,8 @@ pub struct BookDto {
     pub authors: Vec<String>,
     pub language: Option<String>,
     pub discovered_at: DateTime<Utc>,
+    pub notebook_url: Option<String>,
+    pub notebook_source_url: Option<String>,
 }
 
 impl From<Book> for BookDto {
@@ -33,8 +35,23 @@ impl From<Book> for BookDto {
             authors: b.authors,
             language: b.language,
             discovered_at: b.discovered_at,
+            notebook_url: None,
+            notebook_source_url: None,
         }
     }
+}
+
+async fn with_notebook(s: &AppState, book: Book) -> BookDto {
+    let link = match &s.notebook_library {
+        Some(library) => library.cached_link(&book).await,
+        None => None,
+    };
+    let mut dto = BookDto::from(book);
+    if let Some(link) = link {
+        dto.notebook_url = Some(link.notebook_url);
+        dto.notebook_source_url = Some(link.source_url);
+    }
+    dto
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -53,7 +70,11 @@ pub async fn list_books(
         .books
         .list(p.limit.unwrap_or(50), p.offset.unwrap_or(0))
         .await?;
-    Ok(Json(books.into_iter().map(Into::into).collect()))
+    let mut result = Vec::with_capacity(books.len());
+    for book in books {
+        result.push(with_notebook(&s, book).await);
+    }
+    Ok(Json(result))
 }
 
 fn parse_book(id: &str) -> Result<BookId, ApiError> {
@@ -73,7 +94,7 @@ pub async fn get_book(
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "not_found", "book not found"))?;
-    Ok(Json(b.into()))
+    Ok(Json(with_notebook(&s, b).await))
 }
 
 #[derive(Serialize, ToSchema)]

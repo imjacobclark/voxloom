@@ -11,11 +11,17 @@ let
   source = pkgs.applyPatches {
     name = "ebook2audiobook-narration-source";
     src = audio.source;
-    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ];
+    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ./native-cuda.patch ];
   };
   ebook = lib.getExe (
     pkgs.callPackage (audio.source + "/nix/package.nix") {
       fetchFromGitHub = _: source;
+      buildFHSEnv = args: pkgs.buildFHSEnv (args // {
+        profile = (args.profile or "") + lib.optionalString (fish.enable && fish.gpuOnly) ''
+          ${lib.optionalString (lib.hasPrefix "/" audio.nvidiaSmi) ''export PATH=${lib.escapeShellArg (builtins.dirOf audio.nvidiaSmi)}:$PATH''}
+          export LD_LIBRARY_PATH=/run/opengl-driver/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+        '';
+      });
     }
   );
   gpuOrder = pkgs.writeShellScript "voxloom-audiobook-gpus" ''
@@ -91,12 +97,13 @@ let
     ${if fish.enable && fish.gpuOnly then ''
     # Wait for the configured GPU, including while Ollama or the speech server
     # releases its model. Never launch a CPU conversion in this mode.
-    while ! ${gpuOrder} 8192 8192 | ${pkgs.gnugrep}/bin/grep -Fxq ${lib.escapeShellArg fish.gpuUuid}; do
+    while ! ${gpuOrder} ${toString fish.gpuMinFreeMiB} ${toString fish.gpuMinFreeMiB} | ${pkgs.gnugrep}/bin/grep -Fxq ${lib.escapeShellArg fish.gpuUuid}; do
       sleep 5
     done
     device=$(${audio.nvidiaSmi} -i ${lib.escapeShellArg fish.gpuUuid} --query-gpu=name --format=csv,noheader) || device="CUDA"
     printf '%s\n' "$device" > "$device_file"
     export VOXLOOM_REQUIRE_CUDA=1
+    export VOXLOOM_GPU_UUID=${lib.escapeShellArg fish.gpuUuid}
     CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA && has_audio "$2"
     '' else ''
     try_gpus() {

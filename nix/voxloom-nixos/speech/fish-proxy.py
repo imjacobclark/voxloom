@@ -1,17 +1,20 @@
 import http.client
 import fcntl
+import io
 import json
 import os
 import subprocess
 import threading
 import time
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 PORT = int(os.environ.get("FISH_PORT", "8890"))
 GPU_PORT = PORT + 1
 CPU_PORT = PORT + 2
-GPU_MIN_FREE_MIB = 8192
+GPU_MIN_FREE_MIB = int(os.environ.get("FISH_GPU_MIN_FREE_MIB", "8192"))
+GPU_WARM_FREE_MIB = 4096
 GPU_WAIT_SECONDS = 75
 GPU_ONLY = os.environ.get("FISH_GPU_ONLY") == "1"
 GPU_IDLE_SECONDS = 60
@@ -33,17 +36,20 @@ def available_gpu_memory():
         return None
 
 
-def gpu_available():
-    if last_gpu_use and time.monotonic() - last_gpu_use < GPU_IDLE_SECONDS - 5:
+def gpu_available(deadline=None):
+    if not GPU_ONLY and last_gpu_use and time.monotonic() - last_gpu_use < GPU_IDLE_SECONDS - 5:
         return True
-    deadline = time.monotonic() + GPU_WAIT_SECONDS
+    if deadline is None:
+        deadline = time.monotonic() + (INFERENCE_TIMEOUT_SECONDS if GPU_ONLY else GPU_WAIT_SECONDS)
     while True:
         free = available_gpu_memory()
         if free is None and not GPU_ONLY:
             return False
-        if free is not None and free >= GPU_MIN_FREE_MIB:
+        warm = GPU_ONLY and last_gpu_use and time.monotonic() - last_gpu_use < GPU_IDLE_SECONDS - 5
+        minimum = GPU_WARM_FREE_MIB if warm else GPU_MIN_FREE_MIB
+        if free is not None and free >= minimum:
             return True
-        if not GPU_ONLY and time.monotonic() >= deadline:
+        if time.monotonic() >= deadline:
             return False
         time.sleep(5)
 
@@ -61,6 +67,67 @@ def upstream(port, method, path, body=None):
         connection.close()
 
 
+def memory_error(result):
+    return result[0] >= 500 and any(marker in result[2].lower() for marker in (
+        b"out of memory", b"failed to allocate", b"allocation failed", b"cudamalloc",
+    ))
+
+
+def split_input(text):
+    if not isinstance(text, str) or len(text) < 100:
+        return None
+    # Prefer a sentence or clause boundary near the midpoint; otherwise use a word boundary.
+    midpoint = len(text) // 2
+    candidates = [index + 1 for index, char in enumerate(text) if char in ".!?;:" and midpoint // 2 <= index <= midpoint * 3 // 2]
+    if not candidates:
+        candidates = [index for index, char in enumerate(text) if char.isspace() and midpoint // 2 <= index <= midpoint * 3 // 2]
+    if not candidates:
+        return None
+    cut = min(candidates, key=lambda index: abs(index - midpoint))
+    return text[:cut].strip(), text[cut:].strip()
+
+
+def join_wav(parts):
+    output = io.BytesIO()
+    with wave.open(output, "wb") as target:
+        for index, part in enumerate(parts):
+            with wave.open(io.BytesIO(part), "rb") as source:
+                if index == 0:
+                    target.setparams(source.getparams())
+                elif (source.getnchannels(), source.getsampwidth(), source.getframerate(), source.getcomptype()) != (target.getnchannels(), target.getsampwidth(), target.getframerate(), target.getcomptype()):
+                    raise ValueError("Fish Audio returned incompatible WAV formats")
+                target.writeframes(source.readframes(source.getnframes()))
+    return 200, "audio/wav", output.getvalue()
+
+
+def render_gpu(body, deadline):
+    global last_gpu_use
+    while gpu_available(deadline):
+        result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
+        last_gpu_use = time.monotonic() if result[0] == 200 else 0.0
+        if not memory_error(result):
+            return result
+        # A long DAC decode graph can exceed free VRAM even when the weights fit.
+        # Wait for idle unloading and then synthesize smaller contiguous portions.
+        payload = json.loads(body)
+        pieces = split_input(payload.get("input"))
+        if pieces:
+            audio = []
+            for piece in pieces:
+                segment = render_gpu(json.dumps({**payload, "input": piece}).encode(), deadline)
+                if segment[0] != 200:
+                    return segment
+                audio.append(segment[2])
+            try:
+                return join_wav(audio)
+            except (ValueError, wave.Error, EOFError):
+                return 502, "application/json", b'{"error":"Fish Audio WAV concatenation failed"}'
+        # Short requests should fit once competing models release memory. Retry on
+        # CUDA within the long inference deadline instead of failing the episode.
+        time.sleep(min(GPU_IDLE_SECONDS + 5, max(0, deadline - time.monotonic())))
+    return 503, "application/json", b'{"error":"Timed out waiting for Fish Audio GPU capacity"}'
+
+
 def render(body):
     global last_gpu_use
     with generation_lock:
@@ -68,10 +135,7 @@ def render(body):
             # The audiobook runner takes the same lock for its native GPU worker.
             with open(os.environ["FISH_GPU_LOCK"], "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                gpu_available()
-                result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
-                last_gpu_use = time.monotonic() if result[0] == 200 else 0.0
-                return result
+                return render_gpu(body, time.monotonic() + INFERENCE_TIMEOUT_SECONDS)
         if gpu_available():
             result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
             if result[0] < 500:

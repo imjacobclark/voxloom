@@ -1,0 +1,15 @@
+--- a/lib/core.py
++++ b/lib/core.py
+@@ -6042,6 +6042,12 @@
+                     engine_devices = default_engine_settings.get(session['tts_engine'], {}).get('devices', [])
+                     if session['device'] not in engine_devices:
+                         device_error = legends['error_device_engine'].format(engine=session['tts_engine'], device=session['device'].upper(), devices=', '.join(d.upper() for d in engine_devices))
++                    elif (os.environ.get('VOXLOOM_REQUIRE_CUDA') == '1'
++                          and session['tts_engine'] == 'fish_audio'
++                          and session['device'] == devices['CUDA']['proc']):
++                        # Fish uses its own CUDA audio.cpp worker, independent of Torch.
++                        # The launcher reserves the GPU and the native engine enforces CUDA.
++                        os.environ['CUDA_VISIBLE_DEVICES'] = os.environ['VOXLOOM_GPU_UUID']
+                     # a GPU fault earlier in this process (illegal memory access...) lost its GPU context: nothing loads
+                     # on that GPU before a restart, it would fail again with the same opaque error
+                     elif gpu_fault_alert(session['device']) is not None:

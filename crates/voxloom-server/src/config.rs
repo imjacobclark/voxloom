@@ -24,6 +24,7 @@ pub struct Config {
     pub worker: WorkerConfig,
     pub source: SourceConfig,
     pub audiobookshelf: Option<AudiobookshelfConfig>,
+    pub notebook_library: Option<NotebookLibraryConfig>,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
@@ -173,6 +174,13 @@ fn yes() -> bool {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct NotebookLibraryConfig {
+    pub provider: String,
+    pub public_base_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AudiobookshelfConfig {
     pub base_url: String,
     pub public_base_url: Option<String>,
@@ -310,6 +318,20 @@ impl Config {
     /// Cross-field validation. Returns all problems at once.
     pub fn validate(&self) -> Result<(), String> {
         let mut problems: Vec<String> = Vec::new();
+        if let Some(library) = &self.notebook_library {
+            if !self
+                .providers
+                .get(&library.provider)
+                .is_some_and(|p| matches!(p.kind, ProviderKind::OpenNotebook))
+            {
+                problems
+                    .push("notebook_library.provider must name an Open Notebook provider".into());
+            }
+            if validate_endpoint(&library.public_base_url).is_err() {
+                problems
+                    .push("notebook_library.public_base_url must be a valid HTTP(S) URL".into());
+            }
+        }
         if !self.server.bind.ip().is_loopback()
             && self.auth.token.is_none()
             && !self.auth.allow_unauthenticated_non_loopback

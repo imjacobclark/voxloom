@@ -9,7 +9,9 @@ use url::Url;
 use voxloom_adapters::audiobookshelf::{AbsTarget, AudiobookshelfPublisher};
 use voxloom_adapters::bookorbit::BookOrbitSource;
 use voxloom_adapters::folder_source::FolderSource;
-use voxloom_adapters::open_notebook::{OpenNotebookConfig, OpenNotebookGenerator};
+use voxloom_adapters::open_notebook::{
+    LinkedGenerator, NotebookLibrary, OpenNotebookConfig, OpenNotebookGenerator,
+};
 use voxloom_adapters::persistence::SqliteStore;
 use voxloom_adapters::process::{CommandGenerator, CommandSpec};
 use voxloom_adapters::secret::Secret;
@@ -188,6 +190,35 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         max_chapters: config.extraction.max_chapters,
         timeout_secs: config.extraction.timeout_secs,
     };
+    let notebook_library = if let Some(library) = &config.notebook_library {
+        let provider = &config.providers[&library.provider];
+        let key = provider
+            .api_key
+            .as_ref()
+            .map(|k| k.resolve())
+            .transpose()
+            .map_err(BuildError)?;
+        Some(Arc::new(
+            NotebookLibrary::new(
+                url(&provider.base_url)?,
+                url(&library.public_base_url)?,
+                key,
+                source.clone(),
+                extractor.clone(),
+                work_dir.clone(),
+                config.storage.data_dir.join("notebook-links"),
+            )
+            .map_err(|e| BuildError::from(("notebook library", e)))?,
+        ))
+    } else {
+        None
+    };
+    let wrap = |inner: Arc<dyn voxloom_core::ports::MediaGenerator>| -> Arc<dyn voxloom_core::ports::MediaGenerator> {
+        match &notebook_library {
+            Some(library) => Arc::new(LinkedGenerator { inner, library: library.clone(), work_root: work_dir.clone() }),
+            None => inner,
+        }
+    };
     let mk = |g: &GeneratorConfig,
               label: &str,
               series: bool|
@@ -240,15 +271,18 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
     };
     let mut generators = GeneratorRegistry::new();
     if let Some(g) = &config.generators.audiobook {
-        generators = generators.with(JobKind::Audiobook, mk(g, "audiobook generator", false)?);
+        generators = generators.with(
+            JobKind::Audiobook,
+            wrap(mk(g, "audiobook generator", false)?),
+        );
     }
     if let Some(g) = &config.generators.podcast {
-        generators = generators.with(JobKind::Podcast, mk(g, "podcast generator", false)?);
+        generators = generators.with(JobKind::Podcast, wrap(mk(g, "podcast generator", false)?));
     }
     if let Some(g) = &config.generators.podcast_series {
         generators = generators.with(
             JobKind::PodcastSeries,
-            mk(g, "podcast series generator", true)?,
+            wrap(mk(g, "podcast series generator", true)?),
         );
     }
 
@@ -355,6 +389,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         .transpose()
         .map_err(BuildError)?;
     let state = AppState {
+        notebook_library,
         jobs: service.clone(),
         sync: SyncService {
             source,

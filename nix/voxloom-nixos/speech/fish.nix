@@ -115,6 +115,11 @@ in
       default = false;
       description = "Queue speech on the configured GPU and disable CPU synthesis fallback.";
     };
+    gpuMinFreeMiB = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 8192;
+      description = "Free GPU memory required before loading Fish Audio for synthesis.";
+    };
   };
   config = lib.mkIf (cfg.enable && fish.enable) {
     assertions = [
@@ -201,6 +206,7 @@ in
         FISH_GPU_UUID = gpu;
         FISH_PORT = toString fish.port;
         FISH_GPU_ONLY = if fish.gpuOnly then "1" else "0";
+        FISH_GPU_MIN_FREE_MIB = toString fish.gpuMinFreeMiB;
         FISH_GPU_LOCK = "${runtime}/fish-gpu.lock";
         FFMPEG = "${pkgs.ffmpeg}/bin/ffmpeg";
         FISH_VOICES = voices;

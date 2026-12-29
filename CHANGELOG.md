@@ -6,6 +6,7 @@ uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Import searchable ebook sources into persistent Open Notebook notebooks, use their context for whole-book podcasts, and link both media types to their source notebook.
 - Workspace: `voxloom`, `voxloom-core`, `voxloom-adapters`, `voxloom-server`, plus `voxloom-nixos` Nix packaging.
 - Workflow state machine (Discovered → Queued → Extracting → Generating → Validating → Publishing → Completed; Failed, Cancelled) with retry/backoff, recovery and checkpoints, covered by property tests.
 - SQLite persistence with idempotent submission, optimistic concurrency and atomic claiming.
@@ -17,6 +18,7 @@ uses [Semantic Versioning](https://semver.org/).
 - Active job API includes reported generation progress and selected audiobook device for monitoring.
 
 ### Fixed
+- Reserve sufficient P100 capacity for Fish Audio and retry GPU memory failures with smaller speech chunks. Enable native CUDA narration even when the bundled Torch runtime lacks CUDA support.
 - ebook2audiobook narration and chapter metadata clean up letter-spaced headings, internal pause markers, and explicitly marked title and cover pages.
 - Skip contents documents and sections and combine consecutive spine fragments into logical audiobook chapters. Podcast briefings omit navigation and contents pages.
 - Hide API token controls on deployments that use unauthenticated loopback access.

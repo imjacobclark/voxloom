@@ -14,8 +14,10 @@
 //! Episode and speaker *profiles* (models, voices, languages) are managed in Open Notebook itself and referenced here by name.
 
 mod generator;
+mod library;
 
 pub use generator::{OpenNotebookConfig, OpenNotebookGenerator};
+pub use library::{LinkedGenerator, NotebookLibrary, NotebookLink};
 
 use url::Url;
 use voxloom_core::ports::ProviderProbe;

@@ -73,6 +73,10 @@ pub trait BookSource: Send + Sync {
     fn name(&self) -> &str;
     /// Books currently visible in the source. The core deduplicates.
     async fn discover(&self) -> Result<Vec<DiscoveredBook>, StageError>;
+    /// Books available for research, including titles whose audio generation is skipped.
+    async fn discover_for_notebooks(&self) -> Result<Vec<DiscoveredBook>, StageError> {
+        self.discover().await
+    }
     /// Copy the ebook into `dest_dir` and return the file name created inside it.
     async fn fetch(&self, book: &Book, dest_dir: &Path) -> Result<String, StageError>;
 }

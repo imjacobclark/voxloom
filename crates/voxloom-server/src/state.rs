@@ -36,6 +36,7 @@ pub struct ProviderInfo {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub notebook_library: Option<Arc<voxloom_adapters::open_notebook::NotebookLibrary>>,
     pub jobs: JobService,
     pub sync: SyncService,
     pub books: Arc<dyn BookRepository>,

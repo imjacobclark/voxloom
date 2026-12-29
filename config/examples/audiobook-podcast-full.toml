@@ -13,8 +13,13 @@ kind = "open_notebook"
 base_url = "http://127.0.0.1:5055"
 api_key = { file = "/run/credentials/voxloom.service/open-notebook-password" }
 
+# Import each ebook once for notebook research and use its full context for podcasts.
+[notebook_library]
+provider = "notebook"
+public_base_url = "http://127.0.0.1:8502"
+
 [extraction]
-max_chars = 600000
+max_chars = 100000000
 max_chapters = 60
 
 [generators.audiobook.command]

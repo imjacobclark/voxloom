@@ -50,6 +50,24 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
+    if let Some(library) = app.state.notebook_library.clone() {
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    result = library.sync_all() => {
+                        if let Err(e) = result { error!(error = %e.message, "notebook library sync failed"); }
+                    }
+                    _ = stop.changed() => break,
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(sync_every.max(300))) => {}
+                    _ = stop.changed() => break,
+                }
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(bind).await?;
     info!(%bind, "voxloom listening");
     axum::serve(listener, router)

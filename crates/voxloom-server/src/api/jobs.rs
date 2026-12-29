@@ -31,6 +31,7 @@ pub struct JobDto {
     pub completed_stages: Vec<String>,
     pub generation_progress: Option<String>,
     pub generation_device: Option<String>,
+    pub notebook_url: Option<String>,
     pub failure: Option<FailureDto>,
     pub cancel_requested: bool,
     pub created_at: DateTime<Utc>,
@@ -56,6 +57,7 @@ impl From<Job> for JobDto {
                 .collect(),
             generation_progress: None,
             generation_device: None,
+            notebook_url: j.checkpoint.get("notebook_url").map(str::to_owned),
             failure: j.failure.map(|f| FailureDto {
                 stage: f.stage.to_string(),
                 message: f.message,
@@ -69,7 +71,18 @@ impl From<Job> for JobDto {
 }
 
 async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
+    let book_id = job.book_id;
     let mut dto: JobDto = job.into();
+    if dto.notebook_url.is_none() {
+        if let Some(library) = &s.notebook_library {
+            if let Ok(Some(book)) = s.books.get(&book_id).await {
+                dto.notebook_url = library
+                    .cached_link(&book)
+                    .await
+                    .map(|link| link.notebook_url);
+            }
+        }
+    }
     if dto.state == "generating" {
         let dir = s.work_dir.join(&dto.id);
         dto.generation_progress = tokio::fs::read_to_string(dir.join("generation-progress"))

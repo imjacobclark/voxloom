@@ -358,6 +358,7 @@ impl OpenNotebookGenerator {
         name: &str,
         content: &str,
         briefing: &str,
+        notebook_id: Option<&str>,
     ) -> Result<String, StageError> {
         let deadline = Instant::now() + self.cfg.max_wait;
         let mut submitted = false;
@@ -390,13 +391,21 @@ impl OpenNotebookGenerator {
                 }
                 Some(_) => {} // in progress (ours, from before a restart, or just submitted): keep waiting
                 None if !submitted => {
-                    let body = json!({
+                    let mut body = json!({
                         "episode_profile": self.cfg.episode_profile,
                         "speaker_profile": self.cfg.speaker_profile,
                         "episode_name": name,
-                        "content": content,
                         "briefing_suffix": briefing,
                     });
+                    if let Some(id) = notebook_id {
+                        body["notebook_id"] = json!(id);
+                    }
+                    if notebook_id.is_none()
+                        || self.cfg.series
+                        || self.cfg.max_source_chars.is_some()
+                    {
+                        body["content"] = json!(content);
+                    }
                     let r = match self
                         .req(reqwest::Method::POST, "/api/podcasts/generate")
                         .json(&body)
@@ -698,7 +707,9 @@ impl MediaGenerator for OpenNotebookGenerator {
             } else {
                 text
             };
-            let id = self.ensure_episode(name, &content, &briefing).await?;
+            let id = self
+                .ensure_episode(name, &content, &briefing, ctx.checkpoint.get("notebook_id"))
+                .await?;
             let fname = if self.cfg.series {
                 format!("episode-{:03}.mp3", i + 1)
             } else {

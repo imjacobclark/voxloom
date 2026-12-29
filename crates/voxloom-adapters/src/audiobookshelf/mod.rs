@@ -247,7 +247,7 @@ impl AudiobookshelfPublisher {
                 &json!({
                     "title": episode.title,
                     "subtitle": "Voxloom book discussion",
-                    "description": show_notes(ctx.book.title.as_str(), &episode.topics),
+                    "description": show_notes(ctx.book.title.as_str(), &episode.topics, ctx.checkpoint.get("notebook_url")),
                     "episode": (index + 1).to_string(),
                     "episodeType": "full",
                     "pubDate": published.to_rfc2822(),
@@ -264,7 +264,7 @@ impl AudiobookshelfPublisher {
         let mut metadata = json!({
             "title": if ctx.job.kind == voxloom_core::domain::workflow::JobKind::PodcastSeries { format!("{} (Podcast Series)", ctx.book.title.as_str()) } else { format!("{} (Podcast)", ctx.book.title.as_str()) },
             "author": ctx.book.authors.join(", "),
-            "description": show_notes(ctx.book.title.as_str(), &topics),
+            "description": show_notes(ctx.book.title.as_str(), &topics, ctx.checkpoint.get("notebook_url")),
         });
         if let Some(language) = &ctx.book.language {
             metadata["language"] = json!(language);
@@ -308,7 +308,7 @@ fn escape_html(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn show_notes(title: &str, topics: &[String]) -> String {
+fn show_notes(title: &str, topics: &[String], notebook_url: Option<&str>) -> String {
     let mut notes = format!(
         "<p>A source-grounded discussion of {}.</p>",
         escape_html(title)
@@ -319,6 +319,12 @@ fn show_notes(title: &str, topics: &[String]) -> String {
             notes.push_str(&format!("<li>{}</li>", escape_html(topic)));
         }
         notes.push_str("</ul>");
+    }
+    if let Some(url) = notebook_url {
+        notes.push_str(&format!(
+            "<p><a href=\"{}\">Open source notebook</a></p>",
+            escape_html(url).replace('"', "&quot;")
+        ));
     }
     notes
 }
@@ -429,7 +435,9 @@ impl MediaPublisher for AudiobookshelfPublisher {
             .map(serde_json::from_str)
             .transpose()
             .map_err(|e| StageError::permanent(format!("invalid podcast metadata: {e}")))?;
-        let attempts = if podcast_metadata.is_some() { 60 } else { 10 };
+        let needs_metadata =
+            podcast_metadata.is_some() || ctx.checkpoint.get("notebook_url").is_some();
+        let attempts = if needs_metadata { 60 } else { 10 };
         let mut item_id = None;
         for attempt in 0..attempts {
             item_id = self
@@ -440,13 +448,11 @@ impl MediaPublisher for AudiobookshelfPublisher {
                 break;
             }
             if attempt + 1 < attempts {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    if podcast_metadata.is_some() {
-                        2000
-                    } else {
-                        500
-                    },
-                ))
+                tokio::time::sleep(std::time::Duration::from_millis(if needs_metadata {
+                    2000
+                } else {
+                    500
+                }))
                 .await;
             }
         }
@@ -455,6 +461,38 @@ impl MediaPublisher for AudiobookshelfPublisher {
                 StageError::retryable("Audiobookshelf has not indexed the podcast yet")
             })?;
             self.enrich_podcast(id, target, &ctx, &episodes).await?;
+        } else if let Some(notebook_url) = ctx.checkpoint.get("notebook_url") {
+            let id = item_id.as_deref().ok_or_else(|| {
+                StageError::retryable("Audiobookshelf has not indexed the audiobook yet")
+            })?;
+            let response = self
+                .http
+                .get(join(&self.base, &format!("/api/items/{id}")))
+                .bearer_auth(self.token.expose())
+                .send()
+                .await
+                .map_err(map_req)?;
+            if !response.status().is_success() {
+                return Err(map_status(response.status()));
+            }
+            let item: Value = response.json().await.map_err(map_req)?;
+            let description = item
+                .pointer("/media/metadata/description")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let link = format!(
+                "<p><a href=\"{}\">Open source notebook</a></p>",
+                escape_html(notebook_url).replace('"', "&quot;")
+            );
+            if !description.contains(&link) {
+                self.patch(
+                    &format!("/api/items/{id}/media"),
+                    &json!({"metadata": {
+                        "description": format!("{description}{link}")
+                    }}),
+                )
+                .await?;
+            }
         }
         let base = self.public_base.as_ref().unwrap_or(&self.base);
         let url = item_id

@@ -39,6 +39,7 @@ async function load(){
    const b=(t,fn)=>{const x=el('button',t);x.onclick=fn;td.append(x)};
    if(j.state==='failed'){b('Retry',()=>act(j.id,'retry'));b('Force',()=>act(j.id,'retry','?force=true'))}
    if(!['completed','cancelled'].includes(j.state))b('Cancel',()=>act(j.id,'cancel'));
+   if(j.notebook_url){const a=document.createElement('a');a.href=j.notebook_url;a.textContent='Notebook';a.target='_blank';a.rel='noopener';td.append(a)}
    b('Regenerate',()=>act(j.id,'regenerate'));tr.append(td);tb.append(tr)}
   msg('updated '+new Date().toLocaleTimeString())
  }catch(e){msg(e.message)}}

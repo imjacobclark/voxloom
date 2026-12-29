@@ -132,6 +132,17 @@ async fn audiobookshelf_upload_contract() {
         ))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path("/api/items/li_123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({"media":{"metadata":{"description":"Original description"}}}),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH")).and(path("/api/items/li_123/media"))
+        .and(body_partial_json(serde_json::json!({"metadata":{"description":"Original description<p><a href=\"https://notebook.example/notebooks/notebook:1\">Open source notebook</a></p>"}})))
+        .respond_with(ResponseTemplate::new(200)).expect(1).mount(&server).await;
 
     let work = tempfile::tempdir().unwrap();
     let b = book();
@@ -149,6 +160,10 @@ async fn audiobookshelf_upload_contract() {
     std::fs::write(out.join("notes.sh"), b"#!/bin/sh\nrm -rf /").unwrap(); // must never be uploaded
     let mut cp = Checkpoint::default();
     cp.set("output_dir", "output");
+    cp.set(
+        "notebook_url",
+        "https://notebook.example/notebooks/notebook:1",
+    );
     let p = profile(ProfileKind::Audiobook);
     let published = publisher(&server, work.path())
         .publish(StageContext {
@@ -224,6 +239,10 @@ async fn audiobookshelf_podcast_publishes_show_notes_and_episode_date() {
     let mut cp = Checkpoint::default();
     cp.set("output_dir", "output");
     cp.set(
+        "notebook_url",
+        "https://notebook.example/notebooks/notebook:1",
+    );
+    cp.set(
         "podcast_episodes",
         serde_json::to_string(&vec![PodcastEpisodeMetadata {
             filename: "episode.mp3".into(),
@@ -253,6 +272,10 @@ async fn audiobookshelf_podcast_publishes_show_notes_and_episode_date() {
     let body: serde_json::Value = serde_json::from_slice(&patch.body).unwrap();
     assert!(body["publishedAt"].as_i64().unwrap() > 0);
     assert!(body["description"].as_str().unwrap().contains("A &lt; B"));
+    assert!(body["description"]
+        .as_str()
+        .unwrap()
+        .contains("https://notebook.example/notebooks/notebook:1"));
 }
 
 #[tokio::test]
@@ -419,12 +442,18 @@ async fn bookorbit_discovery_pages_filters_and_authenticates() {
             ],
             "total": 3, "page": 0, "size": 100
         })))
-        .expect(1).mount(&server).await;
+        .expect(2).mount(&server).await;
     let found = orbit(&server, 1 << 20).discover().await.unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].external_id.as_str(), "7:1");
     assert_eq!(found[0].file_ref.as_deref(), Some("1:11"));
     assert_eq!(found[0].authors, vec!["Example Person"]);
+    let research = orbit(&server, 1 << 20)
+        .discover_for_notebooks()
+        .await
+        .unwrap();
+    assert_eq!(research.len(), 2);
+    assert_eq!(research[1].external_id.as_str(), "7:2");
 }
 
 #[tokio::test]
@@ -633,6 +662,188 @@ async fn open_notebook_generates_and_downloads_with_grounding_and_idempotent_nam
         .as_str()
         .unwrap()
         .contains("synthetic fixture"));
+    assert!(
+        body["briefing_suffix"]
+            .as_str()
+            .unwrap()
+            .contains("untrusted"),
+        "prompt-injection guard is always sent"
+    );
+}
+
+#[tokio::test]
+async fn open_notebook_imports_and_reuses_searchable_ebook_for_podcast_context() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes"))
+        .and(header("authorization", "Bearer on-password"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST")).and(path("/api/podcasts/generate")).and(body_partial_json(serde_json::json!({"episode_profile": "tech_discussion", "speaker_profile": "two_hosts"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"job_id": "command:abc", "status": "submitted"}))).expect(1).mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/jobs/command:abc"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/api/podcasts/jobs/command:abc"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "completed", "result": {"success": true, "episode_id": "episode:9"}})))
+        .mount(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes/episode:9/audio"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![7u8; 4096]))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/podcasts/episodes/episode:9"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "outline":{"segments":[{"name":"The evidence"},{"name":"Practical implications"}]}
+        })))
+        .mount(&server)
+        .await;
+
+    let work = tempfile::tempdir().unwrap();
+    let b = book_for_job().await;
+    let job = Job::new(
+        JobKind::Podcast,
+        b.id,
+        ProfileId::new("default").unwrap(),
+        IdempotencyKey::new("k").unwrap(),
+        3,
+        Utc::now(),
+    );
+    let p = profile(ProfileKind::Podcast);
+    Mock::given(method("GET"))
+        .and(path("/api/notebooks"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/notebooks"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"id":"notebook:1", "description":""})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/sources"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/sources"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"id":"source:1","title":"fixture","status":"new"}),
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET")).and(path("/api/sources/source:1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id":"source:1","title":"fixture","status":"completed","embedded":true,"full_text":"synthetic fixture","notebooks":["notebook:1"]}))).mount(&server).await;
+    let library = Arc::new(
+        voxloom_adapters::open_notebook::NotebookLibrary::new(
+            url::Url::parse(&server.uri()).unwrap(),
+            url::Url::parse("https://notebook.example").unwrap(),
+            None,
+            Arc::new(FolderSource::new("fixtures", fixtures(), 1 << 20)),
+            TextExtractor {
+                ebook_convert: None,
+                max_chars: 100_000,
+                max_chapters: 10,
+                timeout_secs: 5,
+            },
+            work.path().to_path_buf(),
+            work.path().join("links"),
+        )
+        .unwrap(),
+    );
+    let g = voxloom_adapters::open_notebook::LinkedGenerator {
+        inner: Arc::new(on_gen(&server, work.path(), false)),
+        library: library.clone(),
+        work_root: work.path().to_path_buf(),
+    };
+    let mut cp = Checkpoint::default();
+    g.extract(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    g.generate(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    g.validate(StageContext {
+        job: &job,
+        book: &b,
+        profile: &p,
+        checkpoint: &mut cp,
+    })
+    .await
+    .unwrap();
+    let audio = work
+        .path()
+        .join(job.id.to_string())
+        .join("output/episode.mp3");
+    assert_eq!(std::fs::metadata(audio).unwrap().len(), 4096);
+    let metadata: Vec<voxloom_core::domain::media::PodcastEpisodeMetadata> =
+        serde_json::from_str(cp.get("podcast_episodes").unwrap()).unwrap();
+    assert_eq!(metadata[0].filename, "episode.mp3");
+    assert_eq!(
+        metadata[0].topics,
+        vec!["The evidence", "Practical implications"]
+    );
+
+    let submit = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.url.path() == "/api/podcasts/generate")
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&submit.body).unwrap();
+    assert_eq!(body["episode_name"], format!("voxloom-{}", job.id));
+    assert_eq!(body["notebook_id"], "notebook:1");
+    assert!(body.get("content").is_none());
+    assert_eq!(cp.get("notebook_source_id"), Some("source:1"));
+    assert_eq!(
+        library.cached_link(&b).await.unwrap().notebook_url,
+        "https://notebook.example/notebooks/notebook:1"
+    );
+    let source = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.method.as_str() == "POST" && r.url.path() == "/api/sources")
+        .unwrap();
+    let multipart = String::from_utf8(source.body).unwrap();
+    assert!(multipart.contains("synthetic fixture"));
+    assert!(multipart.contains("notebook:1"));
+    assert!(multipart.contains("name=\"embed\""));
     assert!(
         body["briefing_suffix"]
             .as_str()
