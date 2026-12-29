@@ -105,7 +105,7 @@ async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
             }
         }
     }
-    if dto.state == "generating" {
+    if matches!(dto.state.as_str(), "extracting" | "generating") {
         let dir = s.work_dir.join(&dto.id);
         dto.generation_progress = tokio::fs::read_to_string(dir.join("generation-progress"))
             .await

@@ -13,6 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
 use voxloom_core::domain::catalogue::{Book, BookId, SourceName};
+use voxloom_core::domain::workflow::JobKind;
 use voxloom_core::errors::StageError;
 use voxloom_core::ports::{BookSource, MediaGenerator, StageContext};
 
@@ -177,11 +178,10 @@ impl NotebookLibrary {
             .map_err(|e| error(e.to_string()))
     }
 
-    async fn research(
+    async fn normalize_presentation(
         &self,
         book: &Book,
         link: &mut NotebookLink,
-        text: Option<&Path>,
     ) -> Result<(), StageError> {
         if self.extractor.chapter_extractor.is_some() && !link.presentation_clean {
             let notebook: Notebook = self
@@ -205,6 +205,16 @@ impl NotebookLibrary {
             link.presentation_clean = true;
             self.save_link(book, link).await?;
         }
+        Ok(())
+    }
+
+    async fn research(
+        &self,
+        book: &Book,
+        link: &mut NotebookLink,
+        text: Option<&Path>,
+        progress: &Path,
+    ) -> Result<(), StageError> {
         if self.extractor.chapter_extractor.is_none() || !link.research_note_ids.is_empty() {
             return Ok(());
         }
@@ -266,7 +276,12 @@ impl NotebookLibrary {
         }
         let notes: Vec<Value> = self.send(req).await?;
         let mut ids = Vec::new();
-        for chapter in chapters {
+        for (index, chapter) in chapters.iter().enumerate() {
+            let _ = tokio::fs::write(
+                progress,
+                format!("Researching chapter {} of {}", index + 1, chapters.len()),
+            )
+            .await;
             let file = chapter["file"]
                 .as_str()
                 .ok_or_else(|| error("chapter has no file"))?;
@@ -469,7 +484,7 @@ impl NotebookLibrary {
                             .is_some_and(|ids| ids.contains(&link.notebook_id))
                 })
             {
-                self.research(book, &mut link, text).await?;
+                self.normalize_presentation(book, &mut link).await?;
                 return Ok(link);
             }
         }
@@ -591,7 +606,7 @@ impl NotebookLibrary {
             presentation_clean: false,
         };
         self.save_link(book, &link).await?;
-        self.research(book, &mut link, text).await?;
+        self.normalize_presentation(book, &mut link).await?;
         tracing::info!(book = %book.id, "ebook source linked and embedded in Open Notebook");
         Ok(link)
     }
@@ -613,8 +628,7 @@ impl NotebookLibrary {
                 discovered_at: chrono::Utc::now(),
             };
             if self.cached_link(&book).await.is_some_and(|link| {
-                self.extractor.chapter_extractor.is_none()
-                    || (link.presentation_clean && !link.research_note_ids.is_empty())
+                self.extractor.chapter_extractor.is_none() || link.presentation_clean
             }) {
                 continue;
             }
@@ -635,12 +649,26 @@ pub struct LinkedGenerator {
 }
 
 impl LinkedGenerator {
-    async fn link(&self, ctx: &mut StageContext<'_>) -> Result<(), StageError> {
+    async fn link(
+        &self,
+        ctx: &mut StageContext<'_>,
+        prepare_research: bool,
+    ) -> Result<(), StageError> {
+        let progress = self
+            .work_root
+            .join(ctx.job.id.to_string())
+            .join("generation-progress");
+        let _ = tokio::fs::write(&progress, "Preparing searchable notebook source").await;
         let text = ctx
             .checkpoint
             .get("text")
             .map(|path| self.work_root.join(ctx.job.id.to_string()).join(path));
-        let link = self.library.ensure(ctx.book, text.as_deref()).await?;
+        let mut link = self.library.ensure(ctx.book, text.as_deref()).await?;
+        if prepare_research && ctx.job.kind != JobKind::Audiobook {
+            self.library
+                .research(ctx.book, &mut link, text.as_deref(), &progress)
+                .await?;
+        }
         ctx.checkpoint.set("notebook_id", link.notebook_id);
         ctx.checkpoint.set("notebook_source_id", link.source_id);
         ctx.checkpoint.set("notebook_url", link.notebook_url);
@@ -706,11 +734,11 @@ impl MediaGenerator for LinkedGenerator {
             })
             .await?;
         let _guard = self.library.gate.lock().await;
-        self.link(&mut ctx).await
+        self.link(&mut ctx, false).await
     }
     async fn generate(&self, mut ctx: StageContext<'_>) -> Result<(), StageError> {
         let _guard = self.library.gate.lock().await;
-        self.link(&mut ctx).await?;
+        self.link(&mut ctx, true).await?;
         self.inner.generate(ctx).await
     }
     async fn validate(&self, ctx: StageContext<'_>) -> Result<(), StageError> {

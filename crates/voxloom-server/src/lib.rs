@@ -25,19 +25,8 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let router = api::router(app.state.clone(), &app.config.server);
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let initial_library = app.state.notebook_library.clone();
-    let mut worker_stop = stop_rx.clone();
-    let worker = tokio::spawn(async move {
-        if let Some(library) = initial_library {
-            tokio::select! {
-                result = library.sync_all() => {
-                    if let Err(e) = result { error!(error = %e.message, "initial notebook library sync failed"); }
-                }
-                _ = worker_stop.changed() => return,
-            }
-        }
-        app.worker.run(worker_stop).await;
-    });
+    let worker_stop = stop_rx.clone();
+    let worker = tokio::spawn(app.worker.run(worker_stop));
 
     let sync_every = app.config.worker.sync_interval_secs;
     if sync_every > 0 {
@@ -67,13 +56,13 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(async move {
             loop {
                 tokio::select! {
-                    () = tokio::time::sleep(Duration::from_secs(sync_every.max(300))) => {}
-                    _ = stop.changed() => break,
-                }
-                tokio::select! {
                     result = library.sync_all() => {
                         if let Err(e) = result { error!(error = %e.message, "notebook library sync failed"); }
                     }
+                    _ = stop.changed() => break,
+                }
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(sync_every.max(300))) => {}
                     _ = stop.changed() => break,
                 }
             }
