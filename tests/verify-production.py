@@ -1,5 +1,6 @@
 """Focused offline checks for native production helpers."""
 import importlib.util
+import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,4 +45,7 @@ assert '<|speaker:1|>' in groups[0][1]
 text = '<|speaker:0|>' + 'First sentence. ' * 15 + '<|speaker:1|>' + 'Second sentence. ' * 15
 first, second = fish.split_input(text)
 assert first.startswith('<|speaker:0|>') and second.startswith('<|speaker:1|>')
+context = json.dumps({'voxloom_chapter_research': [{'title': f'Chapter {i}', 'content': f'Unique evidence {i}'} for i in range(10)]})
+segments = '\n'.join(dialogue.chapter_context(context, 7, i) for i in range(1, 6))
+assert all(segments.count(f'Unique evidence {i}') == 1 for i in range(10))
 print('Verified shared chapter order, nested navigation, canonical EPUB and native multi-speaker chunking.')

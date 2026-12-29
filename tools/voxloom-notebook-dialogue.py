@@ -14,6 +14,27 @@ from pathlib import Path
 ALLOWED_DIRECTIONS = {'short pause', 'pause', 'emphasis', 'thoughtfully', 'chuckle', 'laughing', 'curiously', 'warmly', 'sigh'}
 
 
+def chapter_context(content, segments, index=None):
+    """Allocate every chapter to a substantive segment in original reading order."""
+    chapters = json.loads(content)['voxloom_chapter_research']
+    middle = max(1, segments - 2)
+    units = chapters
+    if len(chapters) < middle:
+        units = []
+        for chapter in chapters:
+            text_words = chapter['content'].split()
+            pieces = min(max(1, (middle + len(chapters) - 1) // len(chapters)), max(1, len(text_words) // 20))
+            units.extend({**chapter, 'content': ' '.join(text_words[i*len(text_words)//pieces:(i+1)*len(text_words)//pieces])} for i in range(pieces))
+    groups = [units[i * len(units) // middle:(i + 1) * len(units) // middle] for i in range(middle)]
+    if index is None:
+        return '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]}: {n["content"][:700]}' for n in group) for i, group in enumerate(groups))
+    if index == 0 or index == segments - 1:
+        return 'Book overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]}: {n["content"][:350]}' for n in chapters)
+    group = groups[index-1]
+    quota = min(12000, 90000 // max(1, len(group)))
+    return '\n\n'.join(f'{n["title"]}\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
+
+
 def clean_direction(text):
     return re.sub(r'\[([^\]]+)\]', lambda m: m.group(0) if m.group(1).lower() in ALLOWED_DIRECTIONS else '', text)
 

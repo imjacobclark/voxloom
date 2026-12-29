@@ -13,6 +13,20 @@ def replace(old, new):
     nodes = nodes.replace(old, new, 1)
 
 
+replace('    outline_prompt = get_outline_prompter()\n    outline_prompt_text', '''    context = state["content"]
+    if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
+        from open_notebook.voxloom_dialogue import chapter_context
+        context = chapter_context(context, state["num_segments"])
+    outline_prompt = get_outline_prompter()
+    outline_prompt_text''')
+replace('            "num_segments": state["num_segments"],\n            "context": state["content"],', '            "num_segments": state["num_segments"],\n            "context": context,')
+replace('        data = {\n            "briefing": state["briefing"],', '''        context = state["content"]
+        if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
+            from open_notebook.voxloom_dialogue import chapter_context
+            context = chapter_context(context, len(outline.segments), i)
+        data = {
+            "briefing": state["briefing"],''')
+replace('            "outline": outline,\n            "context": state["content"],', '            "outline": outline,\n            "context": context,')
 replace('        result = await _invoke_and_parse(transcript_prompt_rendered)\n        transcript.extend(result.transcript)', '''        if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
             transcript_prompt_rendered += "\\nUse natural, varied turns and concrete examples. Optional delivery directions are [short pause], [emphasis], [thoughtfully], [chuckle]; never spell out a direction in spoken text. Follow the source chapter order."
         result = await _invoke_and_parse(transcript_prompt_rendered)

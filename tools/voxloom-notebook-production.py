@@ -1,5 +1,6 @@
 """Native podcast production extensions for the pinned Open Notebook release."""
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -50,9 +51,10 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
         status = await embedding_status(sources[source_id].embedding_command_id)
         if status not in (None, 'completed') or not await sources[source_id].get_embedded_chunks():
             raise InvalidInputError('Production source must be indexed before podcast generation')
-    context = '\n\n'.join(f'## {notes[n].title}\n{notes[n].content}' for n in note_ids)
-    if not context.strip():
+    research = [{'title': notes[n].title, 'content': notes[n].content or '', 'note_id': n} for n in note_ids]
+    if not any(note['content'].strip() for note in research):
         raise InvalidInputError('Production research notes are empty')
+    context = json.dumps({'voxloom_chapter_research': research}, ensure_ascii=False)
     base = await EpisodeProfile.get_by_name(episode_profile_name)
     speakers = await SpeakerProfile.get_by_name(speaker_profile_name)
     if not base or not speakers:
