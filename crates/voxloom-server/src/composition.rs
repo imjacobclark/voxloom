@@ -410,7 +410,18 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         )),
         _ => None,
     };
+    let linkding_bookmarks = match config.linkding.as_ref() {
+        Some(linkding) => match (&linkding.api_base_url, &linkding.api_token_file) {
+            (Some(base), Some(path)) => Some(Arc::new(
+                voxloom_adapters::linkding::BookmarkClient::new(url(base)?, path.clone())
+                    .map_err(|e| BuildError::from(("Linkding client", e)))?,
+            )),
+            _ => None,
+        },
+        None => None,
+    };
     let state = AppState {
+        linkding_bookmarks,
         bookorbit_public,
         linkding_public: config
             .linkding

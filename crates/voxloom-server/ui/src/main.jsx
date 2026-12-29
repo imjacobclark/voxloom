@@ -10,6 +10,7 @@ import './index.css'
 
 const root = document.getElementById('root')
 const needsAuth = root.dataset.authRequired === 'true'
+const linkdingEnabled = root.dataset.linkdingEnabled === 'true'
 const states = ['queued', 'discovered', 'extracting', 'generating', 'validating', 'publishing', 'failed', 'completed', 'cancelled']
 const running = ['extracting', 'generating', 'validating', 'publishing']
 
@@ -57,6 +58,30 @@ function App() {
   const [updated, setUpdated] = useState(null)
   const [busy, setBusy] = useState(false)
   const [token, setToken] = useState('')
+  const [bookmarkUrl, setBookmarkUrl] = useState('')
+  const [bookmarkTags, setBookmarkTags] = useState('')
+  const [bookmarkResult, setBookmarkResult] = useState(null)
+  const [bookmarkError, setBookmarkError] = useState('')
+  const [savingBookmark, setSavingBookmark] = useState(false)
+  async function saveBookmark(event) {
+    event.preventDefault()
+    setBookmarkError('')
+    setBookmarkResult(null)
+    setSavingBookmark(true)
+    try {
+      const result = await api('/linkding/bookmarks', {
+        method: 'POST',
+        body: JSON.stringify({ url: bookmarkUrl.trim(), tags: bookmarkTags.split(',').map(tag => tag.trim()).filter(Boolean) })
+      })
+      setBookmarkResult(result)
+      setBookmarkUrl('')
+      setBookmarkTags('')
+    } catch (e) {
+      setBookmarkError(e.message)
+    } finally {
+      setSavingBookmark(false)
+    }
+  }
   const load = useCallback(async () => {
     try {
       const [books, jobs, media, providers] = await Promise.all([
@@ -110,6 +135,18 @@ function App() {
         <div><h2 className="text-2xl font-semibold tracking-tight">Production overview</h2><p className="mt-1 text-sm text-muted-foreground">Track saved articles and ebooks through source research, generation and publishing.</p></div>
         <p className="text-xs text-muted-foreground" role="status">{updated ? `Updated ${updated.toLocaleTimeString()}` : 'Connecting…'}</p>
       </div>
+      {linkdingEnabled && <Card className="gap-3 py-4">
+        <CardHeader className="px-5"><CardTitle>Add a link to Linkding</CardTitle></CardHeader>
+        <CardContent className="px-5">
+          <form onSubmit={saveBookmark} className="flex flex-col gap-3 lg:flex-row lg:items-end">
+            <label className="flex-1 space-y-1.5 text-sm font-medium">URL<Input className="mt-1.5" type="url" required placeholder="https://…" value={bookmarkUrl} onChange={event => setBookmarkUrl(event.target.value)} /></label>
+            <label className="w-full space-y-1.5 text-sm font-medium lg:max-w-72">Tags<Input className="mt-1.5" placeholder="research, reading" value={bookmarkTags} onChange={event => setBookmarkTags(event.target.value)} /></label>
+            <Button disabled={savingBookmark || !bookmarkUrl.trim()} type="submit">{savingBookmark ? 'Saving…' : 'Add bookmark'}</Button>
+          </form>
+          {bookmarkError && <p className="mt-3 text-sm text-destructive" role="alert">{bookmarkError}</p>}
+          {bookmarkResult && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm" role="status"><CircleCheck className="size-4 text-emerald-600" />Saved {bookmarkResult.title || 'bookmark'} to Linkding.<Link href={bookmarkResult.linkding_url}>Open bookmark</Link></div>}
+        </CardContent>
+      </Card>}
       {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">{error}</div>}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         {stats.map(({label, value, icon: Icon}) => <Card key={label} className="gap-2 py-4"><CardHeader className="flex flex-row items-center justify-between px-5"><CardTitle className="text-sm font-medium text-muted-foreground">{label}</CardTitle><Icon className="size-4 text-muted-foreground" /></CardHeader><CardContent className="px-5"><p className="text-3xl font-semibold tabular-nums">{value}</p></CardContent></Card>)}

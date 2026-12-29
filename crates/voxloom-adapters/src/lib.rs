@@ -14,3 +14,5 @@ pub mod secret;
 pub mod text;
 pub mod tts;
 pub mod url_guard;
+
+pub mod linkding;

@@ -170,6 +170,8 @@ pub enum SourceConfig {
 pub struct LinkdingConfig {
     pub directory: PathBuf,
     pub public_base_url: String,
+    pub api_base_url: Option<String>,
+    pub api_token_file: Option<PathBuf>,
 }
 fn default_source_name() -> String {
     "library".into()
@@ -425,6 +427,15 @@ impl Config {
                 problems.push(
                     "linkding requires an absolute export directory and a valid public URL".into(),
                 );
+            }
+            match (&linkding.api_base_url, &linkding.api_token_file) {
+                (None, None) => {}
+                (Some(base), Some(path))
+                    if validate_endpoint(base).is_ok() && path.is_absolute() => {}
+                _ => problems.push(
+                    "linkding bookmark creation needs a valid API URL and absolute token file path"
+                        .into(),
+                ),
             }
             if !matches!(self.source, SourceConfig::Bookorbit { .. }) {
                 problems.push("Linkding EPUB imports require a BookOrbit source".into());

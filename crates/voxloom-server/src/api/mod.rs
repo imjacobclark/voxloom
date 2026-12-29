@@ -20,6 +20,7 @@ use crate::state::AppState;
 pub mod books;
 pub mod health;
 pub mod jobs;
+pub mod linkding;
 pub mod media;
 pub mod profiles;
 
@@ -32,7 +33,7 @@ pub mod profiles;
         books::generate_podcast_series, books::generate_combined,
         jobs::list_jobs, jobs::get_job, jobs::cancel_job, jobs::retry_job, jobs::regenerate_job,
         profiles::list_profiles, profiles::get_profile, profiles::put_profile,
-        media::list_media,
+        media::list_media, linkding::add_bookmark,
     ),
     components(schemas(
         crate::error::ErrorBody, crate::error::ErrorDetail,
@@ -41,7 +42,7 @@ pub mod profiles;
         books::SubmissionResponse, books::SubmittedJob,
         jobs::JobDto, jobs::FailureDto,
         profiles::ProfileDto, profiles::SpeakerDto,
-        media::MediaDto,
+        media::MediaDto, linkding::BookmarkRequest, linkding::BookmarkResponse,
     )),
     modifiers(&SecurityAddon),
 )]
@@ -129,6 +130,7 @@ pub fn router(state: AppState, cfg: &crate::config::ServerConfig) -> Router {
             get(profiles::get_profile).put(profiles::put_profile),
         )
         .route("/providers", get(health::providers))
+        .route("/linkding/bookmarks", post(linkding::add_bookmark))
         .route("/media", get(media::list_media))
         .route("/metrics", get(health::metrics))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));

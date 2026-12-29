@@ -2,7 +2,12 @@
 let
   cfg = config.services.voxloom;
   linkding = cfg.linkdingExport;
+  tokenFile = "/run/voxloom-linkding/bookmark-token";
   browserPython = pkgs.python3.withPackages (ps: [ ps.selenium ]);
+  provisionToken = pkgs.writeShellScript "voxloom-linkding-token" ''
+    exec ${lib.getExe' config.services.linkding.package "linkding"} shell \
+      --command ${lib.escapeShellArg "exec(compile(open('${../../tools/provision-linkding-token.py}').read(), 'provision-linkding-token.py', 'exec'))"}
+  '';
   exportCommand = pkgs.writeShellScript "voxloom-linkding-export" ''
     set -euo pipefail
     ${lib.getExe' config.services.linkding.package "linkding"} shell \
@@ -12,6 +17,11 @@ let
   '';
 in {
   options.services.voxloom.linkdingExport.enable = lib.mkEnableOption "render Linkding URLs in Firefox and import EPUBs into BookOrbit";
+  options.services.voxloom.linkdingExport.bookmarkOwner = lib.mkOption {
+    type = lib.types.str;
+    default = "";
+    description = "Linkding account for bookmarks added through Voxloom. A sole active account is detected automatically.";
+  };
   config = lib.mkIf (cfg.enable && linkding.enable) {
     assertions = [{
       assertion = config.services.linkding.enable && cfg.settings ? linkding
@@ -22,7 +32,33 @@ in {
     }];
     systemd.tmpfiles.rules = [
       "d ${cfg.settings.linkding.directory} 2770 linkding ${cfg.group} -"
+      "d /run/voxloom-linkding 2750 linkding ${cfg.group} -"
     ];
+    services.voxloom.settings.linkding = {
+      api_base_url = "http://127.0.0.1:${toString config.services.linkding.port}";
+      api_token_file = tokenFile;
+    };
+    systemd.services.voxloom-linkding-token = {
+      description = "Provision the Linkding bookmark API credential for Voxloom";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "linkding.service" ];
+      requires = [ "linkding.service" ];
+      before = [ "voxloom.service" ];
+      environment = {
+        VOXLOOM_LINKDING_OWNER = linkding.bookmarkOwner;
+        VOXLOOM_LINKDING_TOKEN_FILE = tokenFile;
+      };
+      serviceConfig = lib.removeAttrs config.systemd.services.linkding-background-tasks.serviceConfig [
+        "ExecStart" "Restart" "RestartSec" "Type" "UMask" "ReadWritePaths"
+        "StateDirectory" "StateDirectoryMode" "BindPaths"
+      ] // {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        UMask = "0027";
+        ReadWritePaths = (config.systemd.services.linkding-background-tasks.serviceConfig.ReadWritePaths or [ ]) ++ [ "/run/voxloom-linkding" ];
+        ExecStart = provisionToken;
+      };
+    };
     systemd.services.voxloom-linkding-export = {
       description = "Render Linkding bookmarks in Firefox for Voxloom";
       after = [ "linkding-background-tasks.service" ];
