@@ -32,6 +32,7 @@ pub struct JobDto {
     pub generation_progress: Option<String>,
     pub generation_device: Option<String>,
     pub notebook_url: Option<String>,
+    pub notebook_podcast_urls: Vec<String>,
     pub failure: Option<FailureDto>,
     pub cancel_requested: bool,
     pub created_at: DateTime<Utc>,
@@ -58,6 +59,27 @@ impl From<Job> for JobDto {
             generation_progress: None,
             generation_device: None,
             notebook_url: j.checkpoint.get("notebook_url").map(str::to_owned),
+            notebook_podcast_urls: j
+                .checkpoint
+                .get("notebook_url")
+                .and_then(|raw| url::Url::parse(raw).ok())
+                .map(|base| {
+                    j.checkpoint
+                        .get("notebook_episode_ids")
+                        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| {
+                            let mut link = base.clone();
+                            link.path_segments_mut()
+                                .ok()?
+                                .clear()
+                                .extend(["api", "podcasts", "episodes", &id, "audio"]);
+                            Some(link.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             failure: j.failure.map(|f| FailureDto {
                 stage: f.stage.to_string(),
                 message: f.message,

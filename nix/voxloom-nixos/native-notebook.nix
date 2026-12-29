@@ -26,10 +26,13 @@ let
   files = [
     "open_notebook/domain/notebook.py"
     "api/models.py"
+    "api/routers/notebooks.py"
     "api/routers/sources.py"
     "open_notebook/database/async_migrate.py"
     "open_notebook/database/migrations/30.surrealql"
     "open_notebook/database/migrations/30_down.surrealql"
+    "open_notebook/database/migrations/31.surrealql"
+    "open_notebook/database/migrations/31_down.surrealql"
     "open_notebook/podcasts/models.py"
     "api/podcast_service.py"
     "api/routers/podcasts.py"

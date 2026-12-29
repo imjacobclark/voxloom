@@ -156,6 +156,8 @@ pub enum SourceConfig {
         #[serde(default = "default_bookorbit_name")]
         name: String,
         base_url: String,
+        #[serde(default)]
+        public_base_url: Option<String>,
         api_key: SecretRef,
         library_ids: Vec<u64>,
         #[serde(default = "yes")]

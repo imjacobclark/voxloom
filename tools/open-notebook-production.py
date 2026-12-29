@@ -28,11 +28,22 @@ def new_file(path, content):
 
 
 edit('open_notebook/domain/notebook.py', [
+    ('    description: str\n    archived:', '    description: str\n    voxloom_identity: Optional[str] = None\n    archived:'),
     ('    last_viewed_at: Optional[datetime] = None\n    command:', '    last_viewed_at: Optional[datetime] = None\n    embedding_command_id: Optional[str] = None\n    command:'),
     ('        command_id_str = str(command_id)\n        logger.info(\n            f"Embed source job submitted', '        command_id_str = str(command_id)\n        await repo_query("UPDATE $id SET embedding_command_id = $command", {"id": ensure_record_id(self.id), "command": command_id_str})\n        self.embedding_command_id = command_id_str\n        logger.info(\n            f"Embed source job submitted'),
 ])
 edit('api/models.py', [
+    ('class NotebookCreate(BaseModel):', 'class NotebookCreate(BaseModel):\n    voxloom_identity: Optional[str] = None'),
+    ('class NotebookUpdate(BaseModel):', 'class NotebookUpdate(BaseModel):\n    voxloom_identity: Optional[str] = None'),
+    ('class NotebookResponse(BaseModel):', 'class NotebookResponse(BaseModel):\n    voxloom_identity: Optional[str] = None'),
     ('class SourceResponse(BaseModel):\n    id: str', 'class SourceResponse(BaseModel):\n    embedding_command_id: Optional[str] = None\n    embedding_status: Optional[str] = None\n    id: str'),
+])
+edit('api/routers/notebooks.py', [
+    ('                description=nb.get("description", ""),\n                archived=nb.get("archived", False),\n                created=str(nb.get("created", "")),\n                updated=str(nb.get("updated", "")),\n                source_count=nb.get("source_count", 0),\n                note_count=nb.get("note_count", 0),\n            )\n            for nb in result', '                description=nb.get("description", ""),\n                voxloom_identity=nb.get("voxloom_identity"),\n                archived=nb.get("archived", False),\n                created=str(nb.get("created", "")),\n                updated=str(nb.get("updated", "")),\n                source_count=nb.get("source_count", 0),\n                note_count=nb.get("note_count", 0),\n            )\n            for nb in result'),
+    ('            name=notebook.name,\n            description=notebook.description,\n        )', '            name=notebook.name,\n            description=notebook.description,\n            voxloom_identity=notebook.voxloom_identity,\n        )'),
+    ('            description=nb.get("description", ""),\n            archived=nb.get("archived", False),', '            description=nb.get("description", ""),\n            voxloom_identity=nb.get("voxloom_identity"),\n            archived=nb.get("archived", False),'),
+    ('            description=new_notebook.description,', '            description=new_notebook.description,\n            voxloom_identity=new_notebook.voxloom_identity,'),
+    ('        if notebook_update.archived is not None:', '        if notebook_update.voxloom_identity is not None:\n            notebook.voxloom_identity = notebook_update.voxloom_identity\n        if notebook_update.archived is not None:'),
 ])
 edit('api/routers/sources.py', [
     ('        # Get associated notebooks\n        notebooks_query = await repo_query(', '''        from open_notebook.voxloom_production import embedding_status
@@ -43,8 +54,8 @@ edit('api/routers/sources.py', [
     ('            processing_info=processing_info,\n            # Notebook associations', '            processing_info=processing_info,\n            embedding_command_id=source.embedding_command_id,\n            embedding_status=embed_state,\n            # Notebook associations'),
 ])
 edit('open_notebook/database/async_migrate.py', [
-    ('            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),', '            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/30.surrealql"),'),
-    ('                "open_notebook/database/migrations/29_down.surrealql"\n            ),', '                "open_notebook/database/migrations/29_down.surrealql"\n            ),\n            AsyncMigration.from_file("open_notebook/database/migrations/30_down.surrealql"),'),
+    ('            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),', '            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/30.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/31.surrealql"),'),
+    ('                "open_notebook/database/migrations/29_down.surrealql"\n            ),', '                "open_notebook/database/migrations/29_down.surrealql"\n            ),\n            AsyncMigration.from_file("open_notebook/database/migrations/30_down.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/31_down.surrealql"),'),
 ])
 new_file('open_notebook/database/migrations/30.surrealql', '''DEFINE FIELD IF NOT EXISTS embedding_command_id ON TABLE source TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS production ON TABLE episode FLEXIBLE TYPE option<object>;
@@ -52,6 +63,8 @@ DEFINE FIELD IF NOT EXISTS production ON TABLE episode FLEXIBLE TYPE option<obje
 new_file('open_notebook/database/migrations/30_down.surrealql', '''REMOVE FIELD IF EXISTS embedding_command_id ON TABLE source;
 REMOVE FIELD IF EXISTS production ON TABLE episode;
 ''')
+new_file('open_notebook/database/migrations/31.surrealql', 'DEFINE FIELD IF NOT EXISTS voxloom_identity ON TABLE notebook TYPE option<string>;\n')
+new_file('open_notebook/database/migrations/31_down.surrealql', 'REMOVE FIELD IF EXISTS voxloom_identity ON TABLE notebook;\n')
 edit('api/podcast_service.py', [
     ('    briefing_suffix: Optional[str] = None\n\n\nclass PodcastGenerationResponse', '    briefing_suffix: Optional[str] = None\n    production: Optional[Dict[str, Any]] = None\n\n\nclass PodcastGenerationResponse'),
     ('        briefing_suffix: Optional[str] = None,\n    ) -> str:', '        briefing_suffix: Optional[str] = None,\n        production: Optional[Dict[str, Any]] = None,\n    ) -> str:'),

@@ -21,6 +21,7 @@ pub struct BookDto {
     pub authors: Vec<String>,
     pub language: Option<String>,
     pub discovered_at: DateTime<Utc>,
+    pub bookorbit_url: Option<String>,
     pub notebook_url: Option<String>,
     pub notebook_source_url: Option<String>,
 }
@@ -35,6 +36,7 @@ impl From<Book> for BookDto {
             authors: b.authors,
             language: b.language,
             discovered_at: b.discovered_at,
+            bookorbit_url: None,
             notebook_url: None,
             notebook_source_url: None,
         }
@@ -47,6 +49,17 @@ async fn with_notebook(s: &AppState, book: Book) -> BookDto {
         None => None,
     };
     let mut dto = BookDto::from(book);
+    if let Some((name, base)) = &s.bookorbit_public {
+        if dto.source == *name {
+            if let Some((_, id)) = dto.external_id.split_once(':') {
+                if id.parse::<u64>().is_ok() {
+                    dto.bookorbit_url = Some(
+                        voxloom_adapters::url_guard::join(base, &format!("/book/{id}")).to_string(),
+                    );
+                }
+            }
+        }
+    }
     if let Some(link) = link {
         dto.notebook_url = Some(link.notebook_url);
         dto.notebook_source_url = Some(link.source_url);

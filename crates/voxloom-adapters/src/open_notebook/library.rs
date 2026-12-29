@@ -31,6 +31,8 @@ pub struct NotebookLink {
     pub research_note_ids: Vec<String>,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub presentation_clean: bool,
 }
 
 pub struct NotebookLibrary {
@@ -50,6 +52,8 @@ pub struct NotebookLibrary {
 struct Notebook {
     id: String,
     description: String,
+    #[serde(default)]
+    voxloom_identity: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +183,28 @@ impl NotebookLibrary {
         link: &mut NotebookLink,
         text: Option<&Path>,
     ) -> Result<(), StageError> {
+        if self.extractor.chapter_extractor.is_some() && !link.presentation_clean {
+            let notebook: Notebook = self
+                .send(self.request(Method::GET, &format!("/api/notebooks/{}", link.notebook_id)))
+                .await?;
+            self.clean_notebook(book, &notebook).await?;
+            if let Some(source) = self.get_source(&link.source_id).await? {
+                if source
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| title.ends_with(" — Ebook source"))
+                {
+                    let _: Value = self
+                        .send(
+                            self.request(Method::PUT, &format!("/api/sources/{}", link.source_id))
+                                .json(&json!({"title": book.title.as_str()})),
+                        )
+                        .await?;
+                }
+            }
+            link.presentation_clean = true;
+            self.save_link(book, link).await?;
+        }
         if self.extractor.chapter_extractor.is_none() || !link.research_note_ids.is_empty() {
             return Ok(());
         }
@@ -325,16 +351,48 @@ impl NotebookLibrary {
             .ok_or_else(|| error("empty chapter research"))
     }
 
+    async fn clean_notebook(&self, book: &Book, notebook: &Notebook) -> Result<(), StageError> {
+        let marker = identity(book);
+        if notebook.voxloom_identity.as_deref() == Some(marker.as_str()) {
+            return Ok(());
+        }
+        let description = notebook
+            .description
+            .lines()
+            .filter(|line| {
+                *line != marker && !line.starts_with("Imported from the ebook library. Author:")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let _: Value = self
+            .send(
+                self.request(Method::PUT, &format!("/api/notebooks/{}", notebook.id))
+                    .json(&json!({"description":description,"voxloom_identity":marker})),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn notebook_for(&self, book: &Book) -> Result<Notebook, StageError> {
         let marker = identity(book);
         let notebooks: Vec<Notebook> = self
             .send(self.request(Method::GET, "/api/notebooks"))
             .await?;
-        if let Some(notebook) = notebooks
-            .into_iter()
-            .find(|n| n.description.lines().next() == Some(marker.as_str()))
-        {
+        if let Some(notebook) = notebooks.into_iter().find(|n| {
+            n.voxloom_identity.as_deref() == Some(marker.as_str())
+                || n.description.lines().next() == Some(marker.as_str())
+        }) {
+            if self.extractor.chapter_extractor.is_some() {
+                self.clean_notebook(book, &notebook).await?;
+            }
             return Ok(notebook);
+        }
+        if self.extractor.chapter_extractor.is_some() {
+            return self
+                .send(self.request(Method::POST, "/api/notebooks").json(
+                    &json!({"name":book.title.as_str(),"description":"","voxloom_identity":marker}),
+                ))
+                .await;
         }
         self.send(self.request(Method::POST, "/api/notebooks").json(&json!({
             "name": book.title.as_str(),
@@ -416,7 +474,8 @@ impl NotebookLibrary {
             }
         }
         let notebook = self.notebook_for(book).await?;
-        let title = format!("{} — Ebook source", book.title.as_str());
+        let title = book.title.as_str().to_owned();
+        let legacy_title = format!("{title} — Ebook source");
         let mut url = join(&self.base, "/api/sources");
         url.query_pairs_mut()
             .append_pair("notebook_id", &notebook.id)
@@ -426,9 +485,9 @@ impl NotebookLibrary {
             query = query.bearer_auth(key.expose());
         }
         let sources: Vec<Source> = self.send(query).await?;
-        let existing = sources
-            .into_iter()
-            .find(|source| source.title.as_deref() == Some(title.as_str()));
+        let existing = sources.into_iter().find(
+            |source| matches!(source.title.as_deref(), Some(t) if t == title || t == legacy_title),
+        );
         let source_id = if let Some(source) = existing {
             let source = self
                 .get_source(&source.id)
@@ -529,6 +588,7 @@ impl NotebookLibrary {
             source_id: source.id,
             research_note_ids: Vec::new(),
             format: None,
+            presentation_clean: false,
         };
         self.save_link(book, &link).await?;
         self.research(book, &mut link, text).await?;
@@ -553,7 +613,8 @@ impl NotebookLibrary {
                 discovered_at: chrono::Utc::now(),
             };
             if self.cached_link(&book).await.is_some_and(|link| {
-                self.extractor.chapter_extractor.is_none() || !link.research_note_ids.is_empty()
+                self.extractor.chapter_extractor.is_none()
+                    || (link.presentation_clean && !link.research_note_ids.is_empty())
             }) {
                 continue;
             }

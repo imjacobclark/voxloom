@@ -156,6 +156,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
             api_key,
             library_ids,
             skip_if_audiobook,
+            ..
         } => {
             let base = url(base_url)?;
             let key = api_key.resolve().map_err(BuildError)?;
@@ -389,7 +390,20 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         .map(|t| t.resolve())
         .transpose()
         .map_err(BuildError)?;
+    let bookorbit_public = match &config.source {
+        SourceConfig::Bookorbit {
+            name,
+            base_url,
+            public_base_url,
+            ..
+        } => Some((
+            name.clone(),
+            url(public_base_url.as_deref().unwrap_or(base_url))?,
+        )),
+        _ => None,
+    };
     let state = AppState {
+        bookorbit_public,
         notebook_library,
         jobs: service.clone(),
         sync: SyncService {

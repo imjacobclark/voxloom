@@ -687,6 +687,7 @@ impl MediaGenerator for OpenNotebookGenerator {
             .await
             .map_err(|e| StageError::retryable(e.to_string()))?;
         let mut episode_metadata = Vec::with_capacity(inputs.len());
+        let mut episode_ids = Vec::with_capacity(inputs.len());
         let manifest = tokio::fs::read(dir.join("text/manifest.json"))
             .await
             .ok()
@@ -727,6 +728,7 @@ impl MediaGenerator for OpenNotebookGenerator {
                     production.as_ref(),
                 )
                 .await?;
+            episode_ids.push(id.clone());
             let fname = if self.cfg.series {
                 format!("episode-{:03}.mp3", i + 1)
             } else {
@@ -767,6 +769,11 @@ impl MediaGenerator for OpenNotebookGenerator {
             .await
             .map_err(|e| StageError::retryable(format!("finalising output: {e}")))?;
         ctx.checkpoint.set("output_dir", "output");
+        ctx.checkpoint.set(
+            "notebook_episode_ids",
+            serde_json::to_string(&episode_ids)
+                .map_err(|e| StageError::permanent(e.to_string()))?,
+        );
         ctx.checkpoint.set(
             "podcast_episodes",
             serde_json::to_string(&episode_metadata)

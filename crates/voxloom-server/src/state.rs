@@ -36,6 +36,7 @@ pub struct ProviderInfo {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub bookorbit_public: Option<(String, url::Url)>,
     pub notebook_library: Option<Arc<voxloom_adapters::open_notebook::NotebookLibrary>>,
     pub jobs: JobService,
     pub sync: SyncService,
