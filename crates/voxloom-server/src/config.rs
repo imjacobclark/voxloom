@@ -188,6 +188,7 @@ fn yes() -> bool {
 pub struct NotebookLibraryConfig {
     pub provider: String,
     pub public_base_url: String,
+    pub web_research_command: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

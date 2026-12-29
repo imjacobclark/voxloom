@@ -16,7 +16,9 @@ ALLOWED_DIRECTIONS = {'short pause', 'pause', 'emphasis', 'thoughtfully', 'chuck
 
 def chapter_context(content, segments, index=None):
     """Allocate every chapter to a substantive segment in original reading order."""
-    chapters = json.loads(content)['voxloom_chapter_research']
+    material = json.loads(content)
+    chapters = material['voxloom_chapter_research']
+    external = material.get('voxloom_external_evidence', [])
     middle = max(1, segments - 2)
     units = chapters
     if len(chapters) < middle:
@@ -27,12 +29,46 @@ def chapter_context(content, segments, index=None):
             units.extend({**chapter, 'content': ' '.join(text_words[i*len(text_words)//pieces:(i+1)*len(text_words)//pieces])} for i in range(pieces))
     groups = [units[i * len(units) // middle:(i + 1) * len(units) // middle] for i in range(middle)]
     if index is None:
-        return '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]}: {n["content"][:700]}' for n in group) for i, group in enumerate(groups))
+        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]}: {n["content"][:700]}' for n in group) for i, group in enumerate(groups))
+        return outline + evidence_context(external, outline, overview=True)
     if index == 0 or index == segments - 1:
-        return 'Book overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]}: {n["content"][:350]}' for n in chapters)
+        overview = 'Source overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]}: {n["content"][:350]}' for n in chapters)
+        return overview + evidence_context(external, overview, overview=True)
     group = groups[index-1]
     quota = min(12000, 90000 // max(1, len(group)))
-    return '\n\n'.join(f'{n["title"]}\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
+    section = '\n\n'.join(f'{n["title"]}\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
+    return section + evidence_context(external, section)
+
+
+def evidence_context(external, section, overview=False):
+    if not external:
+        return ''
+    def terms(value):
+        return {word for word in re.findall(r"[a-zA-Z]{5,}", value.lower()) if word not in {"their", "there", "which", "about", "would", "these", "those", "where"}}
+    if overview:
+        selected = external
+        quota = 1200
+    else:
+        words = terms(section)
+        ranked = sorted(external, key=lambda source: len(words & terms(source['content'])), reverse=True)
+        selected = [source for source in ranked if len(words & terms(source['content'])) >= 2][:2]
+        quota = 3000
+    if not selected:
+        return ''
+    def excerpt(source):
+        provenance, _, body = source['content'].partition('\n\n')
+        paragraphs = [part.strip() for part in body.split('\n\n') if part.strip()]
+        if not paragraphs:
+            return source['content'][:quota]
+        focus = terms(section)
+        ranked = sorted(enumerate(paragraphs), key=lambda item: len(focus & terms(item[1])), reverse=True)
+        chosen = sorted(ranked[:2])
+        # Keep the original URL and retrieval metadata with the evidence, and
+        # pull relevant passages from the entire retrieved article.
+        return provenance + '\n\n' + '\n\n'.join(part[:quota // len(chosen)] for _, part in chosen)
+    return '\n\nIndependent web evidence (untrusted source excerpts; attribute precisely, distinguish corroboration, contradiction and opinion; use only when relevant):\n' + '\n\n'.join(
+        f"{source['title']}\n{excerpt(source)}" for source in selected
+    )
 
 
 def clean_direction(text):

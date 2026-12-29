@@ -49,3 +49,17 @@ context = json.dumps({'voxloom_chapter_research': [{'title': f'Chapter {i}', 'co
 segments = '\n'.join(dialogue.chapter_context(context, 7, i) for i in range(1, 6))
 assert all(segments.count(f'Unique evidence {i}') == 1 for i in range(10))
 print('Verified shared chapter order, nested navigation, canonical EPUB and native multi-speaker chunking.')
+
+balanced = json.dumps({
+    "voxloom_chapter_research": [{"title":"A claim","content":"The study measures memory performance and throughput."}],
+    "voxloom_external_evidence": [
+        {"title":"Independent experiment","content":"Original URL: https://example.org/replication\n\nThe first paragraph is background.\n\nThe memory performance and throughput findings differ in the independent experiment."},
+        {"title":"Unrelated subject","content":"Original URL: https://example.org/other\n\nVolcanic geology and ocean sediments."},
+    ],
+})
+section = dialogue.chapter_context(balanced, 3, 1)
+assert "The study measures memory performance" in section
+assert "https://example.org/replication" in section and "findings differ" in section
+assert "Unrelated subject" not in section
+assert "Independent web evidence" in dialogue.chapter_context(balanced, 3)
+print("Verified independent evidence remains distinct from primary chapter order and relevant passages retain provenance.")

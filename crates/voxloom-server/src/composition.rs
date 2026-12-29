@@ -218,7 +218,8 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
                 work_dir.clone(),
                 config.storage.data_dir.join("notebook-links"),
             )
-            .map_err(|e| BuildError::from(("notebook library", e)))?,
+            .map_err(|e| BuildError::from(("notebook library", e)))?
+            .with_web_research(library.web_research_command.clone()),
         ))
     } else {
         None

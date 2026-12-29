@@ -32,6 +32,14 @@ let
   chapterExtractor = pkgs.writeShellScript "voxloom-extract-chapters" ''
     exec ${pkgs.python3}/bin/python3 ${../../tools/extract-epub-chapters.py} "$@"
   '';
+  browserPython = pkgs.python3.withPackages (ps: [ ps.selenium ]);
+  webResearch = pkgs.writeShellScript "voxloom-web-research" ''
+    export VOXLOOM_FIREFOX=${lib.getExe pkgs.firefox}
+    export VOXLOOM_GECKODRIVER=${lib.getExe pkgs.geckodriver}
+    export VOXLOOM_RENDERER=${../../tools/scrape-linkding-content.py}
+    exec ${lib.getExe pkgs.xvfb-run} -a -s "-screen 0 1600x1200x24" \
+      ${browserPython}/bin/python3 ${../../tools/research-podcast-web.py} "$@"
+  '';
   files = [
     "open_notebook/domain/notebook.py"
     "api/models.py"
@@ -54,11 +62,15 @@ let
 in {
   options.services.voxloom.nativeNotebook = {
     enable = lib.mkEnableOption "native Open Notebook source research and podcast production extensions";
+    webResearch = lib.mkEnableOption "independent web evidence for native podcast production";
     containerName = lib.mkOption { type = lib.types.str; default = "voxloom-notebook"; };
     originalCue = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Absolute path to an original instrumental cue available on the host."; };
   };
   config = lib.mkIf cfg.enable {
     services.voxloom.settings.extraction.chapter_extractor = toString chapterExtractor;
+    services.voxloom.settings.notebook_library = lib.mkIf cfg.webResearch {
+      web_research_command = toString webResearch;
+    };
     systemd.tmpfiles.rules = lib.optional (cfg.originalCue != null) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
     virtualisation.oci-containers.containers.${cfg.containerName} = {
       volumes = (map (file: "${overlay}/${file}:/app/${file}:ro") files) ++ [

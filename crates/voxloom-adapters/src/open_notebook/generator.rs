@@ -717,7 +717,10 @@ impl MediaGenerator for OpenNotebookGenerator {
             };
             let production = ctx.checkpoint.get("notebook_research_note_ids").and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok()).map(|notes| {
                 let selected = if self.cfg.series { notes.get(i).cloned().into_iter().collect::<Vec<_>>() } else { notes };
-                json!({"source_ids":[ctx.checkpoint.get("notebook_source_id")],"research_note_ids":selected,"format":if self.cfg.series { "chapter_companion" } else { ctx.checkpoint.get("podcast_format").unwrap_or("deep_dive") }})
+                let external: Vec<String> = ctx.checkpoint.get("notebook_external_source_ids").and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default();
+                let mut source_ids = ctx.checkpoint.get("notebook_source_id").map(str::to_owned).into_iter().collect::<Vec<_>>();
+                source_ids.extend(external.iter().cloned());
+                json!({"source_ids":source_ids,"external_source_ids":external,"research_note_ids":selected,"format":if self.cfg.series { "chapter_companion" } else { ctx.checkpoint.get("podcast_format").unwrap_or("deep_dive") }})
             });
             let id = self
                 .ensure_episode(

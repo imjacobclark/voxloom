@@ -34,6 +34,12 @@ pub struct NotebookLink {
     pub format: Option<String>,
     #[serde(default)]
     pub presentation_clean: bool,
+    #[serde(default)]
+    pub external_source_ids: Vec<String>,
+    #[serde(default)]
+    pub external_source_refs: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub external_research_complete: bool,
 }
 
 pub struct NotebookLibrary {
@@ -45,6 +51,7 @@ pub struct NotebookLibrary {
     work_root: PathBuf,
     links_root: PathBuf,
     http: Client,
+    web_research_command: Option<PathBuf>,
     /// Serialize source embedding with media synthesis on shared GPU hardware.
     gate: Mutex<()>,
 }
@@ -120,8 +127,14 @@ impl NotebookLibrary {
             work_root,
             links_root,
             http: client(Duration::from_secs(3600))?,
+            web_research_command: None,
             gate: Mutex::new(()),
         })
+    }
+
+    pub fn with_web_research(mut self, command: Option<PathBuf>) -> Self {
+        self.web_research_command = command;
+        self
     }
 
     fn request(&self, method: Method, path: &str) -> RequestBuilder {
@@ -395,6 +408,163 @@ impl NotebookLibrary {
         Ok(output.to_owned())
     }
 
+    async fn web_research(
+        &self,
+        book: &Book,
+        link: &mut NotebookLink,
+        progress: &Path,
+    ) -> Result<(), StageError> {
+        let Some(command) = &self.web_research_command else {
+            return Ok(());
+        };
+        if link.external_research_complete {
+            let mut valid = Vec::new();
+            for id in &link.external_source_ids {
+                if self
+                    .get_source(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|source| {
+                        source.ready()
+                            && source
+                                .notebooks
+                                .as_ref()
+                                .is_some_and(|ids| ids.contains(&link.notebook_id))
+                    })
+                {
+                    valid.push(id.clone());
+                }
+            }
+            if valid.len() == link.external_source_ids.len() {
+                return Ok(());
+            }
+            link.external_source_refs.retain(|_, id| valid.contains(id));
+            link.external_source_ids = valid;
+            link.external_research_complete = false;
+            self.save_link(book, link).await?;
+        }
+        #[derive(Deserialize)]
+        struct Evidence {
+            url: String,
+            title: String,
+            text: String,
+            retrieved_at: String,
+            query: String,
+        }
+
+        let work = self.work_root.join(".web-research").join(fingerprint(book));
+        tokio::fs::create_dir_all(&work)
+            .await
+            .map_err(|e| error(e.to_string()))?;
+        let input = work.join("request.json");
+        let result = work.join("sources.json");
+        let request =
+            json!({"title": book.title.as_str(), "authors": book.authors, "format": link.format});
+        tokio::fs::write(
+            &input,
+            serde_json::to_vec(&request).map_err(|e| error(e.to_string()))?,
+        )
+        .await
+        .map_err(|e| error(e.to_string()))?;
+        let _ = tokio::fs::write(
+            progress,
+            "Searching the web for independent evidence and criticism",
+        )
+        .await;
+        if !result.exists() {
+            let mut process = tokio::process::Command::new(command);
+            process.arg(&input).arg(&work).kill_on_drop(true);
+            let status = tokio::time::timeout(Duration::from_secs(900), process.status()).await;
+            if !matches!(status, Ok(Ok(exit)) if exit.success()) && !result.exists() {
+                return Err(error("Firefox web research did not return sources"));
+            }
+        }
+        let articles: Vec<Evidence> = serde_json::from_slice(
+            &tokio::fs::read(&result)
+                .await
+                .map_err(|e| error(e.to_string()))?,
+        )
+        .map_err(|e| error(e.to_string()))?;
+        let mut url = join(&self.base, "/api/sources");
+        url.query_pairs_mut()
+            .append_pair("notebook_id", &link.notebook_id)
+            .append_pair("limit", "100");
+        let mut request = self.http.get(url);
+        if let Some(key) = &self.key {
+            request = request.bearer_auth(key.expose());
+        }
+        let sources: Vec<Source> = self.send(request).await?;
+        let index_deadline = Instant::now() + Duration::from_secs(600);
+        for (index, article) in articles.iter().enumerate() {
+            let _ = tokio::fs::write(
+                progress,
+                format!(
+                    "Indexing independent web source {} of {}",
+                    index + 1,
+                    articles.len()
+                ),
+            )
+            .await;
+            let marker = format!("Original URL: {}", article.url);
+            let mut source_id = link.external_source_refs.get(&article.url).cloned();
+            for source in sources
+                .iter()
+                .filter(|source| source.title.as_deref() == Some(article.title.as_str()))
+            {
+                if self
+                    .get_source(&source.id)
+                    .await?
+                    .and_then(|source| source.full_text)
+                    .is_some_and(|text| text.starts_with(&marker))
+                {
+                    source_id = Some(source.id.clone());
+                    break;
+                }
+            }
+            let id = match source_id {
+                Some(id) => id,
+                None => {
+                    let content = format!(
+                        "{marker}\nRetrieved: {}\nSearch query: {}\n\n{}",
+                        article.retrieved_at, article.query, article.text
+                    );
+                    let created: Source = self.send(self.request(Method::POST, "/api/sources").json(&json!({
+                        "type":"text", "title":article.title, "content":content, "notebooks":[link.notebook_id],
+                        "embed":true, "async_processing":true
+                    }))).await?;
+                    created.id
+                }
+            };
+            link.external_source_refs
+                .insert(article.url.clone(), id.clone());
+            self.save_link(book, link).await?;
+            match tokio::time::timeout(
+                index_deadline.saturating_duration_since(Instant::now()),
+                self.wait_for_source(&id),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {
+                    if !link.external_source_ids.contains(&id) {
+                        link.external_source_ids.push(id);
+                        self.save_link(book, link).await?;
+                    }
+                }
+                _ => {
+                    tracing::warn!(source = %id, "Supplementary source was not searchable in time")
+                }
+            }
+        }
+        link.external_research_complete =
+            !articles.is_empty() && link.external_source_ids.len() >= articles.len();
+        self.save_link(book, link).await?;
+        if link.external_research_complete || articles.is_empty() {
+            let _ = tokio::fs::remove_dir_all(work).await;
+        }
+        Ok(())
+    }
+
     async fn clean_notebook(&self, book: &Book, notebook: &Notebook) -> Result<(), StageError> {
         let marker = identity(book);
         if notebook.voxloom_identity.as_deref() == Some(marker.as_str()) {
@@ -633,6 +803,9 @@ impl NotebookLibrary {
             research_note_ids: Vec::new(),
             format: None,
             presentation_clean: false,
+            external_source_ids: Vec::new(),
+            external_source_refs: Default::default(),
+            external_research_complete: false,
         };
         self.save_link(book, &link).await?;
         self.normalize_presentation(book, &mut link).await?;
@@ -698,6 +871,19 @@ impl LinkedGenerator {
                 .research(ctx.book, &mut link, text.as_deref(), &progress)
                 .await?;
         }
+        if prepare_research && ctx.job.kind != JobKind::Audiobook {
+            if let Err(e) = self
+                .library
+                .web_research(ctx.book, &mut link, &progress)
+                .await
+            {
+                tracing::warn!(book = %ctx.book.id, error = %e.message, "supplementary web research unavailable; using the primary source");
+            }
+        }
+        ctx.checkpoint.set(
+            "notebook_external_source_ids",
+            serde_json::to_string(&link.external_source_ids).map_err(|e| error(e.to_string()))?,
+        );
         ctx.checkpoint.set("notebook_id", link.notebook_id);
         ctx.checkpoint.set("notebook_source_id", link.source_id);
         ctx.checkpoint.set("notebook_url", link.notebook_url);
