@@ -110,30 +110,43 @@ def join_wav(parts):
     return 200, "audio/wav", output.getvalue()
 
 
+def render_pieces(payload, pieces, deadline):
+    audio = []
+    for piece in pieces:
+        segment = render_gpu(json.dumps({**payload, "input": piece}).encode(), deadline)
+        if segment[0] != 200:
+            return segment
+        audio.append(segment[2])
+    try:
+        return join_wav(audio)
+    except (ValueError, wave.Error, EOFError):
+        return 502, "application/json", b'{"error":"Fish Audio WAV concatenation failed"}'
+
+
 def render_gpu(body, deadline):
     global last_gpu_use
+    payload = json.loads(body)
+    text = payload.get("input")
+    # The DAC graph grows with generated duration. Bound each inference and
+    # reassemble the original speech request in order before returning it.
+    pieces = split_input(text) if isinstance(text, str) and len(text) > 400 else None
+    if pieces and all(pieces):
+        return render_pieces(payload, pieces, deadline)
+    failures = 0
     while gpu_available(deadline):
         result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
         last_gpu_use = time.monotonic() if result[0] == 200 else 0.0
-        if not memory_error(result):
+        worker_unavailable = result[0] == 502 and b"worker unavailable" in result[2]
+        if not memory_error(result) and not worker_unavailable:
             return result
-        # A long DAC decode graph can exceed free VRAM even when the weights fit.
-        # Wait for idle unloading and then synthesize smaller contiguous portions.
-        payload = json.loads(body)
-        pieces = split_input(payload.get("input"))
-        if pieces:
-            audio = []
-            for piece in pieces:
-                segment = render_gpu(json.dumps({**payload, "input": piece}).encode(), deadline)
-                if segment[0] != 200:
-                    return segment
-                audio.append(segment[2])
-            try:
-                return join_wav(audio)
-            except (ValueError, wave.Error, EOFError):
-                return 502, "application/json", b'{"error":"Fish Audio WAV concatenation failed"}'
-        # Short requests should fit once competing models release memory. Retry on
-        # CUDA within the long inference deadline instead of failing the episode.
+        # A CUDA allocation failure can terminate the backend before it returns
+        # an HTTP error. Both cases deserve the same bounded recovery.
+        pieces = split_input(text)
+        if pieces and all(pieces):
+            return render_pieces(payload, pieces, deadline)
+        failures += 1
+        if failures >= 3:
+            return result
         time.sleep(min(GPU_IDLE_SECONDS + 5, max(0, deadline - time.monotonic())))
     return 503, "application/json", b'{"error":"Timed out waiting for Fish Audio GPU capacity"}'
 

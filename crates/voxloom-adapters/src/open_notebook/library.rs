@@ -137,10 +137,13 @@ impl NotebookLibrary {
         &self,
         request: RequestBuilder,
     ) -> Result<T, StageError> {
-        let r = request
-            .send()
-            .await
-            .map_err(|_| error("Open Notebook library request failed"))?;
+        let r = request.send().await.map_err(|e| {
+            if e.is_timeout() {
+                error("Open Notebook request timed out; completed research is saved for retry")
+            } else {
+                error("Open Notebook library request failed")
+            }
+        })?;
         if !r.status().is_success() {
             return Err(error(format!(
                 "Open Notebook library returned HTTP {}",
@@ -222,6 +225,10 @@ impl NotebookLibrary {
             .work_root
             .join(".notebook-research")
             .join(fingerprint(book));
+        let research_cache = scratch.join("responses");
+        tokio::fs::create_dir_all(&research_cache)
+            .await
+            .map_err(|e| error(e.to_string()))?;
         let owned;
         let text_path = if let Some(path) = text {
             path
@@ -307,7 +314,10 @@ impl NotebookLibrary {
             for paragraph in chapter_text.split('\n') {
                 for word in paragraph.split_whitespace() {
                     if chunk.len() + word.len() > 16000 && !chunk.is_empty() {
-                        evidence.push(self.transform(transform_id, &chunk).await?);
+                        evidence.push(
+                            self.transform(&research_cache, transform_id, &chunk)
+                                .await?,
+                        );
                         chunk.clear();
                     }
                     chunk.push_str(word);
@@ -316,14 +326,20 @@ impl NotebookLibrary {
                 chunk.push('\n');
             }
             if !chunk.trim().is_empty() {
-                evidence.push(self.transform(transform_id, &chunk).await?);
+                evidence.push(
+                    self.transform(&research_cache, transform_id, &chunk)
+                        .await?,
+                );
             }
             // Every passage contributes; reduce long chapter evidence in bounded
             // groups before it reaches the native episode's outline model.
             while evidence.len() > 1 && evidence.iter().map(String::len).sum::<usize>() > 12000 {
                 let mut reduced = Vec::new();
                 for group in evidence.chunks(4) {
-                    reduced.push(self.transform(transform_id, &group.join("\n\n")).await?);
+                    reduced.push(
+                        self.transform(&research_cache, transform_id, &group.join("\n\n"))
+                            .await?,
+                    );
                 }
                 if reduced.len() >= evidence.len() {
                     break;
@@ -346,24 +362,37 @@ impl NotebookLibrary {
         link.research_note_ids = ids;
         link.format = Some(select_format(book, chapters.len()));
         self.save_link(book, link).await?;
-        if text.is_none() {
-            let _ = tokio::fs::remove_dir_all(&scratch).await;
-        }
+        let _ = tokio::fs::remove_dir_all(&scratch).await;
         Ok(())
     }
 
-    async fn transform(&self, id: &str, text: &str) -> Result<String, StageError> {
+    async fn transform(&self, cache: &Path, id: &str, text: &str) -> Result<String, StageError> {
+        let digest = hex::encode(Sha256::digest(format!("{id}\0{text}").as_bytes()));
+        let path = cache.join(format!("{digest}.txt"));
+        if let Ok(saved) = tokio::fs::read_to_string(&path).await {
+            if !saved.trim().is_empty() {
+                return Ok(saved);
+            }
+        }
         let result: Value = self
             .send(
                 self.request(Method::POST, "/api/transformations/execute")
+                    .timeout(Duration::from_secs(1200))
                     .json(&json!({"transformation_id": id, "input_text": text})),
             )
             .await?;
-        result["output"]
+        let output = result["output"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| error("empty chapter research"))
+            .ok_or_else(|| error("empty chapter research"))?;
+        let partial = path.with_extension("partial");
+        tokio::fs::write(&partial, output)
+            .await
+            .map_err(|e| error(e.to_string()))?;
+        tokio::fs::rename(partial, path)
+            .await
+            .map_err(|e| error(e.to_string()))?;
+        Ok(output.to_owned())
     }
 
     async fn clean_notebook(&self, book: &Book, notebook: &Notebook) -> Result<(), StageError> {

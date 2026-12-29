@@ -11,7 +11,7 @@ let
   source = pkgs.applyPatches {
     name = "ebook2audiobook-narration-source";
     src = audio.source;
-    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ./native-cuda.patch ];
+    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ./native-cuda.patch ./shared-fish-router.patch ];
   };
   ebook = lib.getExe (
     pkgs.callPackage (audio.source + "/nix/package.nix") {
@@ -51,11 +51,6 @@ let
     mkdir -p "$(${pkgs.coreutils}/bin/dirname "$E2A_HOME")"
     exec 9>"$E2A_HOME.lock"
     ${pkgs.util-linux}/bin/flock 9
-    ${lib.optionalString (fish.enable && fish.gpuOnly) ''
-      printf '%s\n' 'Waiting for GPU' > "$device_file"
-      exec 8>${lib.escapeShellArg "${fish.directory}/fish-gpu.lock"}
-      ${pkgs.util-linux}/bin/flock 8
-    ''}
     # Adopt a legacy interrupted session only if its source copy is byte-identical
     # and newer than this job's input. Newly submitted regenerations get fresh IDs.
     marker="$(${pkgs.coreutils}/bin/dirname "$output")/.ebook2audiobook-session"
@@ -99,18 +94,19 @@ let
       ''}
     ''}
     ${if fish.enable && fish.gpuOnly then ''
-    # Wait for the configured GPU, including while Ollama or the speech server
-    # releases its model. Never launch a CPU conversion in this mode.
-    while ! ${gpuOrder} ${toString fish.gpuMinFreeMiB} ${toString fish.gpuMinFreeMiB} | ${pkgs.gnugrep}/bin/grep -Fxq ${lib.escapeShellArg fish.gpuUuid}; do
-      sleep 5
-    done
+    # Fish audio uses the same queued GPU router as native podcasts. The router
+    # takes the per-request GPU lock and handles small retries without losing E2A's completed sentences.
     device=$(${audio.nvidiaSmi} -i ${lib.escapeShellArg fish.gpuUuid} --query-gpu=name --format=csv,noheader) || device="CUDA"
-    printf '%s\n' "$device" > "$device_file"
+    printf '%s\n' "$device (Fish Audio router)" > "$device_file"
     export VOXLOOM_REQUIRE_CUDA=1
     export VOXLOOM_GPU_UUID=${lib.escapeShellArg fish.gpuUuid}
-    CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA && has_audio "$2"
+    export VOXLOOM_FISH_ROUTER=http://127.0.0.1:${toString fish.port}/v1/audio/speech
+    CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA
+    if ! has_audio "$2"; then
+      echo "ebook2audiobook did not produce an M4B; completed sentences will be resumed" >&2
+      exit 1
+    fi
     ${lib.optionalString cfg.nativeNotebook.enable ''
-      ${pkgs.util-linux}/bin/flock -u 8
       if [ -s "$(${pkgs.coreutils}/bin/dirname "$output")/text/manifest.json" ]; then
         ${pkgs.python3}/bin/python3 ${../../../tools/audiobook-production.py} \
           --ffmpeg ${pkgs.ffmpeg}/bin/ffmpeg --ffprobe ${pkgs.ffmpeg}/bin/ffprobe \
