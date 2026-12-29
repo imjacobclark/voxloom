@@ -84,10 +84,17 @@ impl AppState {
     pub async fn sync_and_enqueue(
         &self,
     ) -> Result<(voxloom_core::application::SyncReport, usize), CoreError> {
-        let report = self.sync.sync().await?;
+        let report = if self.notebook_library.is_some() {
+            self.sync.sync_with_notebook_sources().await?
+        } else {
+            self.sync.sync().await?
+        };
         let mut submitted = 0;
         for book in &report.new_books {
             for kind in &self.auto_generate {
+                if *kind == JobKind::Audiobook && !report.new_audiobook_books.contains(book) {
+                    continue;
+                }
                 if self.submit(*kind, *book, None, None).await?.1 {
                     submitted += 1;
                 }

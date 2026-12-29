@@ -1,0 +1,122 @@
+"""Native podcast-creator multi-speaker batches through the local Fish router."""
+import asyncio
+import base64
+import difflib
+import hashlib
+import json
+import os
+import re
+import subprocess
+import urllib.request
+from pathlib import Path
+
+
+ALLOWED_DIRECTIONS = {'short pause', 'pause', 'emphasis', 'thoughtfully', 'chuckle', 'laughing', 'curiously', 'warmly', 'sigh'}
+
+
+def clean_direction(text):
+    return re.sub(r'\[([^\]]+)\]', lambda m: m.group(0) if m.group(1).lower() in ALLOWED_DIRECTIONS else '', text)
+
+
+def batches(transcript, voices):
+    voice_ids = list(dict.fromkeys(voices.values()))
+    if not voice_ids or len(voice_ids) > 2:
+        raise ValueError('Fish dialogue supports one or two configured voices')
+    current, size = [], 0
+    for turn in transcript:
+        text = clean_direction(turn.dialogue).strip()
+        if not text:
+            continue
+        text = f'<|speaker:{voice_ids.index(voices[turn.speaker])}|>{text}'
+        if current and (len(current) >= 4 or size + len(text) > 650):
+            yield voice_ids, ' '.join(current)
+            current, size = [], 0
+        current.append(text)
+        size += len(text)
+    if current:
+        yield voice_ids, ' '.join(current)
+
+
+def render_one(url, key, payload, target):
+    headers = {'Content-Type': 'application/json'}
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    request = urllib.request.Request(url, json.dumps(payload).encode(), headers)
+    with urllib.request.urlopen(request, timeout=172800) as response:
+        audio = response.read()
+    if len(audio) < 1024:
+        raise RuntimeError('Fish returned empty audio')
+    partial = target.with_suffix('.partial')
+    partial.write_bytes(audio)
+    partial.replace(target)
+
+
+def words(text):
+    text = re.sub(r'<\|speaker:\d+\|>|\[[^\]]+\]', '', text)
+    return re.findall(r"[\w]+(?:'[\w]+)?", text.casefold())
+
+
+def verify(url, key, expected, path):
+    wav = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', 'pipe:1'], capture_output=True, check=True).stdout
+    # The streaming WAV encoder uses unknown RIFF lengths on stdout; repair them.
+    import io
+    import wave
+    with wave.open(io.BytesIO(wav), 'rb') as original:
+        buffer = io.BytesIO()
+        with wave.open(buffer, 'wb') as fixed:
+            fixed.setparams(original.getparams())
+            fixed.writeframes(original.readframes(original.getnframes()))
+        wav = buffer.getvalue()
+    headers = {'Content-Type': 'application/json'}
+    if key:
+        headers['Authorization'] = 'Bearer ' + key
+    request = urllib.request.Request(url.removesuffix('/speech') + '/verify', json.dumps({'audio': base64.b64encode(wav).decode()}).encode(), headers)
+    with urllib.request.urlopen(request, timeout=172800) as response:
+        result = json.load(response)
+    intended = words(expected)
+    actual = words(result.get('text', ''))
+    matcher = difflib.SequenceMatcher(a=intended, b=actual, autojunk=False)
+    omissions = max((i2-i1 for op, i1, i2, j1, j2 in matcher.get_opcodes() if op == 'delete'), default=0)
+    similarity = matcher.ratio()
+    return {'similarity': similarity, 'largest_omission': omissions, 'passed': bool(actual) and similarity >= 0.80 and omissions < 8}
+
+
+async def render_dialogue(transcript, voices, tts_config, output_dir):
+    url = tts_config.get('base_url', '').rstrip('/')
+    if not url:
+        raise ValueError('Fish router base_url is missing')
+    if not url.endswith('/v1'):
+        url += '/v1'
+    url += '/audio/speech'
+    clips = Path(output_dir) / 'clips'
+    clips.mkdir(parents=True, exist_ok=True)
+    paths = []
+    report = []
+    for index, (voice_ids, input_text) in enumerate(batches(transcript, voices)):
+        payload = {'model': 'fish_audio_s2_pro', 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
+        target = clips / f'{index:05}-{digest}.mp3'
+        for attempt in range(3):
+            try:
+                if not target.is_file():
+                    await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)
+                if os.getenv('VOXLOOM_VERIFY_AUDIO') == '1':
+                    qa = await asyncio.to_thread(verify, url, tts_config.get('api_key'), input_text, target)
+                    report.append({'clip':target.name, 'attempt':attempt+1, **qa})
+                    (Path(output_dir) / 'quality.json').write_text(json.dumps(report, indent=2))
+                    if not qa['passed']:
+                        target.unlink()
+                        raise RuntimeError('Speech verification did not match the expected transcript')
+                break
+            except (OSError, RuntimeError):
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(5)
+        paths.append(target)
+    if not paths:
+        raise RuntimeError('No dialogue rendered')
+    # The native combiner reads all MP3s, including old mismatched clips.
+    for stale in clips.glob('*.mp3'):
+        if stale not in paths:
+            stale.unlink()
+    return paths

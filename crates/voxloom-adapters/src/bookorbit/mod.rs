@@ -55,6 +55,14 @@ struct BookCard {
     language: Option<String>,
     #[serde(default)]
     files: Vec<FileRef>,
+    #[serde(default, rename = "linkedBooks")]
+    linked_books: Vec<LinkedBook>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LinkedBook {
+    #[serde(default)]
+    formats: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -105,10 +113,15 @@ impl BookOrbitSource {
     fn pick_ebook(card: &BookCard, skip_if_audiobook: bool) -> Option<&FileRef> {
         let fmt = |f: &FileRef| f.format.as_deref().map(str::to_ascii_lowercase);
         if skip_if_audiobook
-            && card
+            && (card
                 .files
                 .iter()
                 .any(|f| fmt(f).is_some_and(|x| AUDIO_FORMATS.contains(&x.as_str())))
+                || card
+                    .linked_books
+                    .iter()
+                    .flat_map(|book| &book.formats)
+                    .any(|format| AUDIO_FORMATS.contains(&format.to_ascii_lowercase().as_str())))
         {
             return None;
         }

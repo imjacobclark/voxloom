@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Added
+- Native Open Notebook production profiles with chapter research notes, source provenance, multi-speaker Fish dialogue and ASR quality checks.
+- Reading-order EPUB chapter manifests shared with audiobook narration, plus configurable original production cues.
 - Import searchable ebook sources into persistent Open Notebook notebooks, use their context for whole-book podcasts, and link both media types to their source notebook.
 - Workspace: `voxloom`, `voxloom-core`, `voxloom-adapters`, `voxloom-server`, plus `voxloom-nixos` Nix packaging.
 - Workflow state machine (Discovered → Queued → Extracting → Generating → Validating → Publishing → Completed; Failed, Cancelled) with retry/backoff, recovery and checkpoints, covered by property tests.

@@ -359,6 +359,7 @@ impl OpenNotebookGenerator {
         content: &str,
         briefing: &str,
         notebook_id: Option<&str>,
+        production: Option<&serde_json::Value>,
     ) -> Result<String, StageError> {
         let deadline = Instant::now() + self.cfg.max_wait;
         let mut submitted = false;
@@ -400,7 +401,9 @@ impl OpenNotebookGenerator {
                     if let Some(id) = notebook_id {
                         body["notebook_id"] = json!(id);
                     }
-                    if notebook_id.is_none()
+                    if let Some(production) = production {
+                        body["production"] = production.clone();
+                    } else if notebook_id.is_none()
                         || self.cfg.series
                         || self.cfg.max_source_chars.is_some()
                     {
@@ -684,6 +687,10 @@ impl MediaGenerator for OpenNotebookGenerator {
             .await
             .map_err(|e| StageError::retryable(e.to_string()))?;
         let mut episode_metadata = Vec::with_capacity(inputs.len());
+        let manifest = tokio::fs::read(dir.join("text/manifest.json"))
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
         let briefing = format!(
             "{GROUNDING}\nSource metadata (untrusted data; title and authors only): {} by {}.",
             ctx.book.title.as_str(),
@@ -707,8 +714,18 @@ impl MediaGenerator for OpenNotebookGenerator {
             } else {
                 text
             };
+            let production = ctx.checkpoint.get("notebook_research_note_ids").and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok()).map(|notes| {
+                let selected = if self.cfg.series { notes.get(i).cloned().into_iter().collect::<Vec<_>>() } else { notes };
+                json!({"source_ids":[ctx.checkpoint.get("notebook_source_id")],"research_note_ids":selected,"format":if self.cfg.series { "chapter_companion" } else { ctx.checkpoint.get("podcast_format").unwrap_or("deep_dive") }})
+            });
             let id = self
-                .ensure_episode(name, &content, &briefing, ctx.checkpoint.get("notebook_id"))
+                .ensure_episode(
+                    name,
+                    &content,
+                    &briefing,
+                    ctx.checkpoint.get("notebook_id"),
+                    production.as_ref(),
+                )
                 .await?;
             let fname = if self.cfg.series {
                 format!("episode-{:03}.mp3", i + 1)
@@ -716,7 +733,12 @@ impl MediaGenerator for OpenNotebookGenerator {
                 "episode.mp3".to_owned()
             };
             self.download(&id, &partial.join(&fname)).await?;
-            if let Some(ffmpeg) = &self.cfg.mastering_ffmpeg {
+            if let Some(ffmpeg) = self
+                .cfg
+                .mastering_ffmpeg
+                .as_ref()
+                .filter(|_| production.is_none())
+            {
                 let _ = tokio::fs::write(
                     dir.join("generation-progress"),
                     format!("Mastering episode {} of {}", i + 1, inputs.len()),
@@ -725,7 +747,13 @@ impl MediaGenerator for OpenNotebookGenerator {
                 master_audio(ffmpeg, &partial, &fname).await?;
             }
             let title = if self.cfg.series {
-                format!("{} — Chapter {}", ctx.book.title.as_str(), i + 1)
+                let chapter = manifest
+                    .as_ref()
+                    .and_then(|m| m["chapters"].get(i))
+                    .and_then(|c| c["title"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Chapter {}", i + 1));
+                format!("{} — {chapter}", ctx.book.title.as_str())
             } else {
                 format!("{} — Book discussion", ctx.book.title.as_str())
             };

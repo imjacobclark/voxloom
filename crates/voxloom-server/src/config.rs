@@ -253,6 +253,7 @@ fn default_max_wait() -> u64 {
 pub struct ExtractionConfig {
     /// Absolute path of Calibre's `ebook-convert` (needed for anything but `.txt`).
     pub ebook_convert: Option<PathBuf>,
+    pub chapter_extractor: Option<PathBuf>,
     pub max_chars: usize,
     pub max_chapters: usize,
     pub timeout_secs: u64,
@@ -261,6 +262,7 @@ impl Default for ExtractionConfig {
     fn default() -> Self {
         Self {
             ebook_convert: None,
+            chapter_extractor: None,
             max_chars: 600_000,
             max_chapters: 60,
             timeout_secs: 600,

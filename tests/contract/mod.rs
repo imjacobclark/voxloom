@@ -539,6 +539,7 @@ fn on_gen(server: &MockServer, work: &Path, series: bool) -> OpenNotebookGenerat
         1 << 20,
         TextExtractor {
             ebook_convert: None,
+            chapter_extractor: None,
             max_chars: 100_000,
             max_chapters: 10,
             timeout_secs: 5,
@@ -765,6 +766,7 @@ async fn open_notebook_imports_and_reuses_searchable_ebook_for_podcast_context()
             Arc::new(FolderSource::new("fixtures", fixtures(), 1 << 20)),
             TextExtractor {
                 ebook_convert: None,
+                chapter_extractor: None,
                 max_chars: 100_000,
                 max_chapters: 10,
                 timeout_secs: 5,
@@ -1089,6 +1091,7 @@ async fn live_open_notebook_submit_and_failure_mapping() {
         1 << 20,
         TextExtractor {
             ebook_convert: None,
+            chapter_extractor: None,
             max_chars: 100_000,
             max_chapters: 10,
             timeout_secs: 5,

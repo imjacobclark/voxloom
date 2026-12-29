@@ -23,6 +23,7 @@ pub struct ExtractedText {
 pub struct TextExtractor {
     /// Absolute path of Calibre's `ebook-convert`; required for anything but `.txt`.
     pub ebook_convert: Option<PathBuf>,
+    pub chapter_extractor: Option<PathBuf>,
     pub max_chars: usize,
     pub max_chapters: usize,
     pub timeout_secs: u64,
@@ -39,6 +40,78 @@ impl TextExtractor {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        if ext != "txt" {
+            if let Some(program) = &self.chapter_extractor {
+                let epub = if ext == "epub" {
+                    input.to_path_buf()
+                } else {
+                    let tool = self.ebook_convert.clone().ok_or_else(|| {
+                        StageError::permanent("Calibre is required to convert this ebook to EPUB")
+                    })?;
+                    let out = text_dir.join("converted.epub");
+                    let spec = CommandSpec {
+                        program: tool,
+                        args: vec!["{in}".into(), "{out}".into()],
+                        timeout_secs: self.timeout_secs,
+                        env: BTreeMap::new(),
+                        env_passthrough: vec!["PATH".into(), "HOME".into(), "LANG".into()],
+                    };
+                    let result = run(
+                        &spec,
+                        &[
+                            ("in", &input.to_string_lossy()),
+                            ("out", &out.to_string_lossy()),
+                        ],
+                        work,
+                    )
+                    .await?;
+                    if !result.status_ok {
+                        return Err(StageError::permanent(format!(
+                            "ebook conversion failed: {}",
+                            result.tail.trim()
+                        )));
+                    }
+                    out
+                };
+                let spec = CommandSpec {
+                    program: program.clone(),
+                    args: vec!["{in}".into(), "{out}".into(), self.max_chars.to_string()],
+                    timeout_secs: self.timeout_secs,
+                    env: BTreeMap::new(),
+                    env_passthrough: vec![],
+                };
+                let result = run(
+                    &spec,
+                    &[
+                        ("in", &epub.to_string_lossy()),
+                        ("out", &text_dir.to_string_lossy()),
+                    ],
+                    work,
+                )
+                .await?;
+                if !result.status_ok {
+                    return Err(StageError::permanent(format!(
+                        "structured ebook extraction failed: {}",
+                        result.tail.trim()
+                    )));
+                }
+                let manifest = tokio::fs::read(text_dir.join("manifest.json"))
+                    .await
+                    .map_err(|e| StageError::retryable(e.to_string()))?;
+                let manifest: serde_json::Value = serde_json::from_slice(&manifest)
+                    .map_err(|e| StageError::permanent(e.to_string()))?;
+                let chapter_count = manifest["chapters"]
+                    .as_array()
+                    .map(Vec::len)
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| StageError::permanent("missing chapters in ebook manifest"))?;
+                return Ok(ExtractedText {
+                    book: text_dir.join("book.txt"),
+                    chapters_dir: text_dir.join("chapters"),
+                    chapter_count,
+                });
+            }
+        }
         let raw_path = if ext == "txt" {
             input.to_path_buf()
         } else {
@@ -93,6 +166,14 @@ impl TextExtractor {
                 .await
                 .map_err(|e| StageError::retryable(e.to_string()))?;
         }
+        let manifest = serde_json::json!({"version": 1, "chapters": chapters.iter().enumerate().map(|(i, text)| {
+            let id = format!("{:03}", i + 1);
+            let title = text.lines().find(|line| is_heading(line)).unwrap_or("Opening section");
+            serde_json::json!({"id":id,"title":title,"file":format!("chapters/{id}.txt")})
+        }).collect::<Vec<_>>()});
+        tokio::fs::write(text_dir.join("manifest.json"), manifest.to_string())
+            .await
+            .map_err(|e| StageError::retryable(e.to_string()))?;
         Ok(ExtractedText {
             book,
             chapters_dir,
@@ -217,6 +298,7 @@ mod tests {
         std::fs::write(&input, "Chapter 1\nhello\nChapter 2\nworld\n").unwrap();
         let ex = TextExtractor {
             ebook_convert: None,
+            chapter_extractor: None,
             max_chars: 1000,
             max_chapters: 10,
             timeout_secs: 5,

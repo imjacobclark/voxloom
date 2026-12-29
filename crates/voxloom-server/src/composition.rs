@@ -186,6 +186,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
     // Generators.
     let extractor = TextExtractor {
         ebook_convert: config.extraction.ebook_convert.clone(),
+        chapter_extractor: config.extraction.chapter_extractor.clone(),
         max_chars: config.extraction.max_chars,
         max_chapters: config.extraction.max_chapters,
         timeout_secs: config.extraction.timeout_secs,

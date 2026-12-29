@@ -1,0 +1,108 @@
+"""Native podcast production extensions for the pinned Open Notebook release."""
+import asyncio
+import os
+from pathlib import Path
+
+from surreal_commands import get_command_status
+
+from open_notebook.domain.notebook import Note, Notebook
+from open_notebook.exceptions import InvalidInputError
+from open_notebook.podcasts.models import EpisodeProfile, SpeakerProfile
+
+
+FORMATS = {
+    'deep_dive': (8, '25–40 minutes. Develop the central question in chapter order, connect evidence and counterarguments, then synthesize.'),
+    'technical': (9, '20–40 minutes. Start with a concrete problem, explain prerequisites, work through examples and technical trade-offs in source order. Make formulas and code intelligible aloud.'),
+    'chapter_companion': (5, '10–20 minutes. Teach only the selected chapter in its original order; relate its concepts to the book without inventing material.'),
+    'debate': (7, '15–30 minutes. Present competing source-supported arguments fairly, challenge evidence and conclude with unresolved questions.'),
+    'documentary': (9, '25–45 minutes. Use chronological or causal storytelling, a strong opening question, concrete scenes supported by evidence, and a satisfying conclusion.'),
+    'fiction': (7, '20–30 minutes. Discuss plot, characters, structure and themes in narrative order, distinguishing interpretation from events.'),
+    'brief': (3, '3–5 minutes. A concise introduction, essential insights and a useful conclusion.'),
+}
+
+
+async def embedding_status(command_id):
+    if not command_id:
+        return None
+    status = await get_command_status(command_id)
+    if status is None:
+        return 'unknown'
+    result = getattr(status, 'result', None)
+    if status.status == 'completed' and isinstance(result, dict) and result.get('success') is False:
+        return 'failed'
+    return status.status
+
+
+async def prepare_production(notebook_id, episode_profile_name, speaker_profile_name, production):
+    if not notebook_id:
+        raise InvalidInputError('Notebook is required for source-grounded production')
+    notebook = await Notebook.get(notebook_id)
+    source_ids = production.get('source_ids') or []
+    note_ids = production.get('research_note_ids') or []
+    format_name = production.get('format', 'deep_dive')
+    if format_name not in FORMATS or not source_ids or not note_ids:
+        raise InvalidInputError('Production needs sources, research notes and a supported format')
+    sources = {str(s.id): s for s in await notebook.get_sources()}
+    notes = {str(n.id): n for n in await notebook.get_notes(include_content=True)}
+    if any(s not in sources for s in source_ids) or any(n not in notes for n in note_ids):
+        raise InvalidInputError('Production sources and notes must belong to its notebook')
+    for source_id in source_ids:
+        status = await embedding_status(sources[source_id].embedding_command_id)
+        if status not in (None, 'completed') or not await sources[source_id].get_embedded_chunks():
+            raise InvalidInputError('Production source must be indexed before podcast generation')
+    context = '\n\n'.join(f'## {notes[n].title}\n{notes[n].content}' for n in note_ids)
+    if not context.strip():
+        raise InvalidInputError('Production research notes are empty')
+    base = await EpisodeProfile.get_by_name(episode_profile_name)
+    speakers = await SpeakerProfile.get_by_name(speaker_profile_name)
+    if not base or not speakers:
+        raise InvalidInputError('Production requires configured base episode and speaker profiles')
+    segments, direction = FORMATS[format_name]
+    name = f'voxloom_production_{format_name}_v1'
+    profile = await EpisodeProfile.get_by_name(name)
+    if not profile:
+        profile = EpisodeProfile(name=name, description=f'Voxloom {format_name} production',
+            speaker_config=str(speakers.id), outline_llm=base.outline_llm,
+            transcript_llm=base.transcript_llm, language=base.language,
+            default_briefing=f'VOXLOOM_NATIVE_PRODUCTION\n{direction} Follow the supplied chapter research in order. Use specific source evidence. Preserve continuity across segments. Do not invent claims or quotations. Write natural spoken dialogue with occasional [short pause], [emphasis], [chuckle] or [thoughtfully] directions when relevant.',
+            num_segments=segments, max_tokens=8192)
+        await profile.save()
+    provenance = {'notebook_id': str(notebook.id), 'source_ids': source_ids,
+                  'research_note_ids': note_ids, 'format': format_name}
+    return profile.name, speakers.name, context, provenance
+
+
+async def finish_audio(audio, result, production, output_dir):
+    """Master the native podcast in place; use an optional original cue asset."""
+    from open_notebook.podcasts.audio_paths import to_relative_audio_path
+    to_relative_audio_path(audio)
+    path = Path(audio).resolve()
+    if not path.is_relative_to(Path(output_dir).resolve()):
+        raise ValueError('Native episode audio is outside the episode directory')
+    target = path.with_name('production.mp3')
+    command = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(path)]
+    cue = os.getenv('VOXLOOM_ORIGINAL_CUE')
+    if cue and Path(cue).is_file():
+        command += ['-i', cue, '-filter_complex',
+                    '[1:a]atrim=0:8,afade=t=out:st=6:d=2,volume=0.30,adelay=0[theme];'
+                    '[0:a]adelay=2000:all=1[voice];[voice][theme]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-16:TP=-2:LRA=11[out]', '-map', '[out]']
+    else:
+        command += ['-af', 'loudnorm=I=-16:TP=-2:LRA=11']
+    command += ['-codec:a', 'libmp3lame', '-b:a', '128k', str(target)]
+    process = await asyncio.create_subprocess_exec(*command, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _, error = await process.communicate()
+    if process.returncode or not target.is_file() or target.stat().st_size < 1024:
+        raise RuntimeError(f'Native podcast mastering failed: {error.decode(errors="replace")[-300:]}')
+    production['music'] = bool(cue and Path(cue).is_file())
+    return str(target)
+
+
+async def register_episode_note(episode):
+    notebook = await Notebook.get(episode.production['notebook_id'])
+    title = f'Voxloom podcast — {episode.name}'
+    if any(note.title == title for note in await notebook.get_notes()):
+        return
+    base = os.getenv('API_URL', '').rstrip('/')
+    note = Note(title=title, note_type='ai', content=f'Native podcast episode: {episode.id}\n\n[Listen to the episode]({base}/api/podcasts/episodes/{episode.id}/audio)\n\nFormat: {episode.production["format"]}\nSource IDs: {", ".join(episode.production["source_ids"])}')
+    await note.save()
+    await note.add_to_notebook(str(notebook.id))

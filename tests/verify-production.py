@@ -1,0 +1,47 @@
+"""Focused offline checks for native production helpers."""
+import importlib.util
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from zipfile import ZipFile
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, file):
+    spec = importlib.util.spec_from_file_location(name, file)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+extractor = load('chapter_extractor', ROOT / 'tools/extract-epub-chapters.py')
+dialogue = load('dialogue', ROOT / 'tools/voxloom-notebook-dialogue.py')
+fish = load('fish', ROOT / 'nix/voxloom-nixos/speech/fish-proxy.py')
+
+with tempfile.TemporaryDirectory() as directory:
+    book = Path(directory) / 'fixture.epub'
+    with ZipFile(book, 'w') as archive:
+        archive.writestr('META-INF/container.xml', '<container><rootfiles><rootfile full-path="EPUB/book.opf"/></rootfiles></container>')
+        archive.writestr('EPUB/book.opf', '<package><metadata><title>Fixture</title><creator>Author</creator></metadata><manifest><item id="nav" href="nav.xhtml" properties="nav"/><item id="body" href="body.xhtml"/><item id="extra" href="continuation.xhtml"/></manifest><spine><itemref idref="nav"/><itemref idref="body"/><itemref idref="extra"/></spine></package>')
+        archive.writestr('EPUB/nav.xhtml', '<html xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="body.xhtml#first">One</a><ol><li><a href="body.xhtml#section">Section</a></li></ol></li><li><a href="body.xhtml#second">Two</a></li></ol></nav></body></html>')
+        archive.writestr('EPUB/body.xhtml', '<html><body><h1 id="first">One</h1><p>First passage.</p><h2 id="section">Section</h2><p>Nested passage.</p><h1 id="second">Two</h1><p>Second passage.</p></body></html>')
+        archive.writestr('EPUB/continuation.xhtml', '<html><body><p>Continued final chapter.</p></body></html>')
+    chapters, meta = extractor.extract(book)
+    assert len(chapters) == 2, chapters
+    assert 'Nested passage' in chapters[0][2]
+    assert 'Continued final chapter' in chapters[1][2]
+    normalized = Path(directory) / 'narration.epub'
+    extractor.narration_epub(normalized, chapters, meta)
+    reextracted, _ = extractor.extract(normalized)
+    assert [chapter[2] for chapter in reextracted] == [chapter[2] for chapter in chapters]
+
+turns = [SimpleNamespace(speaker='Alex', dialogue='[thoughtfully] A test.'), SimpleNamespace(speaker='Jamie', dialogue='[invented direction] Another test.')]
+groups = list(dialogue.batches(turns, {'Alex':'af_heart', 'Jamie':'am_michael'}))
+assert len(groups) == 1 and 'invented direction' not in groups[0][1]
+assert '<|speaker:1|>' in groups[0][1]
+text = '<|speaker:0|>' + 'First sentence. ' * 15 + '<|speaker:1|>' + 'Second sentence. ' * 15
+first, second = fish.split_input(text)
+assert first.startswith('<|speaker:0|>') and second.startswith('<|speaker:1|>')
+print('Verified shared chapter order, nested navigation, canonical EPUB and native multi-speaker chunking.')

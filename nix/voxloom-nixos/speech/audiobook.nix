@@ -39,6 +39,10 @@ let
     export E2A_HOME=${lib.escapeShellArg audio.directory}
     export DO_NOT_TRACK=1
     output="$2"
+    manifest_book="$(${pkgs.coreutils}/bin/dirname "$output")/text/narration.epub"
+    if [ -s "$manifest_book" ]; then
+      set -- "$manifest_book" "$2" "$3"
+    fi
     device_file="$(${pkgs.coreutils}/bin/dirname "$output")/generation-device"
     printf '%s\n' 'Waiting for converter' > "$device_file"
     # The workflow ID is stable for the job, including across device changes and
@@ -105,6 +109,16 @@ let
     export VOXLOOM_REQUIRE_CUDA=1
     export VOXLOOM_GPU_UUID=${lib.escapeShellArg fish.gpuUuid}
     CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA && has_audio "$2"
+    ${lib.optionalString cfg.nativeNotebook.enable ''
+      ${pkgs.util-linux}/bin/flock -u 8
+      if [ -s "$(${pkgs.coreutils}/bin/dirname "$output")/text/manifest.json" ]; then
+        ${pkgs.python3}/bin/python3 ${../../../tools/audiobook-production.py} \
+          --ffmpeg ${pkgs.ffmpeg}/bin/ffmpeg --ffprobe ${pkgs.ffmpeg}/bin/ffprobe \
+          --output "$output" --manifest "$(${pkgs.coreutils}/bin/dirname "$output")/text/manifest.json" \
+          ${lib.optionalString fish.qualityCheck "--verify-url http://127.0.0.1:${toString fish.port}/v1/audio/verify"} \
+          ${lib.optionalString (cfg.nativeNotebook.originalCue != null) "--cue ${lib.escapeShellArg cfg.nativeNotebook.originalCue}"}
+      fi
+    ''}
     '' else ''
     try_gpus() {
       for gpu in $(${gpuOrder} ${if fish.enable then "8192" else "0"}); do

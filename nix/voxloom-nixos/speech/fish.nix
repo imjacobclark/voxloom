@@ -10,6 +10,7 @@ let
   runtime = fish.directory;
   voices = "${runtime}/fish/voices";
   model = "${runtime}/fish/fish-audio-s2-pro-q8_0.gguf";
+  asrModel = "${runtime}/fish/qwen3-asr-0.6b-q8_0.gguf";
   gpu = fish.gpuUuid;
   referenceText = "The morning light filled the room as we opened a new book. Every page offers a chance to discover a different perspective and understand the world a little better.";
   archive = pkgs.fetchurl {
@@ -54,7 +55,13 @@ let
             task = "tts";
             mode = "offline";
           }
-        ];
+        ] ++ lib.optional fish.qualityCheck {
+          id = "voxloom_asr";
+          family = "qwen3_asr";
+          path = asrModel;
+          task = "asr";
+          mode = "offline";
+        };
       }
     );
   server =
@@ -115,6 +122,7 @@ in
       default = false;
       description = "Queue speech on the configured GPU and disable CPU synthesis fallback.";
     };
+    qualityCheck = lib.mkEnableOption "native Qwen3 ASR verification on the speech GPU";
     gpuMinFreeMiB = lib.mkOption {
       type = lib.types.ints.positive;
       default = 8192;
@@ -168,6 +176,15 @@ in
           fi
           mv ${model}.partial ${model}
         fi
+        ${lib.optionalString fish.qualityCheck ''
+          asr_checksum=5c53bbb9a6b2ade85c16c290c560658ca18b78a23c323378528f1f945683fcbe
+          if ! printf '%s  %s\n' "$asr_checksum" ${asrModel} | sha256sum --check --status; then
+            curl --fail --location --retry 5 --continue-at - --output ${asrModel}.partial \
+              https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/b0cc520b36ebcf0434a97184224a670677379895/Qwen3-ASR-0.6B-GGUF/qwen3-asr-0.6b-q8_0.gguf
+            printf '%s  %s\n' "$asr_checksum" ${asrModel}.partial | sha256sum --check --status
+            mv ${asrModel}.partial ${asrModel}
+          fi
+        ''}
         for voice in af_heart am_michael; do
           if ! ffprobe -v error "${voices}/$voice.wav" >/dev/null 2>&1; then
             jq -n --arg voice "$voice" --arg input ${lib.escapeShellArg referenceText} \
@@ -207,6 +224,7 @@ in
         FISH_PORT = toString fish.port;
         FISH_GPU_ONLY = if fish.gpuOnly then "1" else "0";
         FISH_GPU_MIN_FREE_MIB = toString fish.gpuMinFreeMiB;
+        FISH_QUALITY_CHECK = if fish.qualityCheck then "1" else "0";
         FISH_GPU_LOCK = "${runtime}/fish-gpu.lock";
         FFMPEG = "${pkgs.ffmpeg}/bin/ffmpeg";
         FISH_VOICES = voices;

@@ -1,0 +1,89 @@
+"""Build a small, version-pinned overlay for the native Open Notebook API and worker.
+
+Every replacement is checked against the upstream source. A new upstream version
+must be reviewed instead of silently shipping an incomplete extension.
+"""
+import sys
+from pathlib import Path
+
+
+source, output = map(Path, sys.argv[1:3])
+
+
+def edit(path, replacements):
+    original = (source / path).read_text()
+    for old, new in replacements:
+        if original.count(old) != 1:
+            raise ValueError(f'Expected exactly one match in {path}: {old[:100]}')
+        original = original.replace(old, new, 1)
+    target = output / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(original)
+
+
+def new_file(path, content):
+    target = output / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+
+
+edit('open_notebook/domain/notebook.py', [
+    ('    last_viewed_at: Optional[datetime] = None\n    command:', '    last_viewed_at: Optional[datetime] = None\n    embedding_command_id: Optional[str] = None\n    command:'),
+    ('        command_id_str = str(command_id)\n        logger.info(\n            f"Embed source job submitted', '        command_id_str = str(command_id)\n        await repo_query("UPDATE $id SET embedding_command_id = $command", {"id": ensure_record_id(self.id), "command": command_id_str})\n        self.embedding_command_id = command_id_str\n        logger.info(\n            f"Embed source job submitted'),
+])
+edit('api/models.py', [
+    ('class SourceResponse(BaseModel):\n    id: str', 'class SourceResponse(BaseModel):\n    embedding_command_id: Optional[str] = None\n    embedding_status: Optional[str] = None\n    id: str'),
+])
+edit('api/routers/sources.py', [
+    ('        # Get associated notebooks\n        notebooks_query = await repo_query(', '''        from open_notebook.voxloom_production import embedding_status
+        embed_state = await embedding_status(source.embedding_command_id)
+
+        # Get associated notebooks
+        notebooks_query = await repo_query('''),
+    ('            processing_info=processing_info,\n            # Notebook associations', '            processing_info=processing_info,\n            embedding_command_id=source.embedding_command_id,\n            embedding_status=embed_state,\n            # Notebook associations'),
+])
+edit('open_notebook/database/async_migrate.py', [
+    ('            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),', '            AsyncMigration.from_file("open_notebook/database/migrations/29.surrealql"),\n            AsyncMigration.from_file("open_notebook/database/migrations/30.surrealql"),'),
+    ('                "open_notebook/database/migrations/29_down.surrealql"\n            ),', '                "open_notebook/database/migrations/29_down.surrealql"\n            ),\n            AsyncMigration.from_file("open_notebook/database/migrations/30_down.surrealql"),'),
+])
+new_file('open_notebook/database/migrations/30.surrealql', '''DEFINE FIELD IF NOT EXISTS embedding_command_id ON TABLE source TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS production ON TABLE episode FLEXIBLE TYPE option<object>;
+''')
+new_file('open_notebook/database/migrations/30_down.surrealql', '''REMOVE FIELD IF EXISTS embedding_command_id ON TABLE source;
+REMOVE FIELD IF EXISTS production ON TABLE episode;
+''')
+edit('api/podcast_service.py', [
+    ('    briefing_suffix: Optional[str] = None\n\n\nclass PodcastGenerationResponse', '    briefing_suffix: Optional[str] = None\n    production: Optional[Dict[str, Any]] = None\n\n\nclass PodcastGenerationResponse'),
+    ('        briefing_suffix: Optional[str] = None,\n    ) -> str:', '        briefing_suffix: Optional[str] = None,\n        production: Optional[Dict[str, Any]] = None,\n    ) -> str:'),
+    ('            # Validate episode profile exists', '''            if production is not None:
+                from open_notebook.voxloom_production import prepare_production
+                episode_profile_name, speaker_profile_name, content, production = await prepare_production(
+                    notebook_id, episode_profile_name, speaker_profile_name, production
+                )
+            # Validate episode profile exists'''),
+    ('                "briefing_suffix": briefing_suffix,', '                "briefing_suffix": briefing_suffix,\n                "production": production,'),
+])
+edit('open_notebook/podcasts/models.py', [
+    ('    content: str = Field(..., description="Source content")', '    content: str = Field(..., description="Source content")\n    production: Optional[Dict[str, Any]] = None'),
+])
+edit('commands/podcast_commands.py', [
+    ('    briefing_suffix: Optional[str] = None\n\n\nclass PodcastGenerationOutput', '    briefing_suffix: Optional[str] = None\n    production: Optional[Dict[str, Any]] = None\n\n\nclass PodcastGenerationOutput'),
+    ('            content=input_data.content,\n            audio_file=None,', '            content=input_data.content,\n            production=input_data.production,\n            audio_file=None,'),
+    ('        raw_audio_path = result.get("final_output_file_path") if result else None', '''        raw_audio_path = result.get("final_output_file_path") if result else None
+        if input_data.production and raw_audio_path and not str(raw_audio_path).startswith("ERROR:"):
+            from open_notebook.voxloom_production import finish_audio
+            raw_audio_path = await finish_audio(raw_audio_path, result, input_data.production, output_dir)'''),
+    ('        await episode.save()\n\n        if audio_error:', '''        await episode.save()
+        if input_data.production and not audio_error and audio_file_rel:
+            from open_notebook.voxloom_production import register_episode_note
+            await register_episode_note(episode)
+
+        if audio_error:'''),
+])
+edit('api/routers/podcasts.py', [
+    ('    briefing: str\n    audio_file:', '    briefing: str\n    production: Optional[dict] = None\n    audio_file:'),
+    ('            briefing_suffix=request.briefing_suffix,', '            briefing_suffix=request.briefing_suffix,\n            production=request.production,'),
+    ('                    briefing=episode.briefing,', '                    briefing=episode.briefing,\n                    production=episode.production,'),
+    ('            briefing=episode.briefing,\n            audio_file=', '            briefing=episode.briefing,\n            production=episode.production,\n            audio_file='),
+    ('            episode_name=episode_name,\n            content=content,\n        )', '            episode_name=episode_name,\n            content=content,\n            notebook_id=episode.production.get("notebook_id") if episode.production else None,\n            production=episode.production,\n        )'),
+])

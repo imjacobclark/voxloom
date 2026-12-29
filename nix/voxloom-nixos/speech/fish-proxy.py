@@ -1,8 +1,10 @@
 import http.client
+import base64
 import fcntl
 import io
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -54,10 +56,10 @@ def gpu_available(deadline=None):
         time.sleep(5)
 
 
-def upstream(port, method, path, body=None):
+def upstream(port, method, path, body=None, content_type="application/json"):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=INFERENCE_TIMEOUT_SECONDS if method == "POST" else 10)
     try:
-        headers = {"Content-Type": "application/json"} if body is not None else {}
+        headers = {"Content-Type": content_type} if body is not None else {}
         connection.request(method, path, body=body, headers=headers)
         response = connection.getresponse()
         return response.status, response.getheader("Content-Type", "application/octet-stream"), response.read()
@@ -78,13 +80,21 @@ def split_input(text):
         return None
     # Prefer a sentence or clause boundary near the midpoint; otherwise use a word boundary.
     midpoint = len(text) // 2
-    candidates = [index + 1 for index, char in enumerate(text) if char in ".!?;:" and midpoint // 2 <= index <= midpoint * 3 // 2]
+    tags = list(re.finditer(r'<\|speaker:\d+\|>|\[[^\]]+\]', text))
+    boundaries = [tag.start() for tag in tags if tag.group().startswith('<|speaker:') and tag.start() > 0]
+    if boundaries:
+        cut = min(boundaries, key=lambda index: abs(index - midpoint))
+        return text[:cut].strip(), text[cut:].strip()
+    def safe(index):
+        return not any(tag.start() < index < tag.end() for tag in tags)
+    candidates = [index + 1 for index, char in enumerate(text) if char in ".!?;:" and midpoint // 2 <= index <= midpoint * 3 // 2 and safe(index + 1)]
     if not candidates:
-        candidates = [index for index, char in enumerate(text) if char.isspace() and midpoint // 2 <= index <= midpoint * 3 // 2]
+        candidates = [index for index, char in enumerate(text) if char.isspace() and midpoint // 2 <= index <= midpoint * 3 // 2 and safe(index)]
     if not candidates:
         return None
     cut = min(candidates, key=lambda index: abs(index - midpoint))
-    return text[:cut].strip(), text[cut:].strip()
+    continuation = next((tag.group() for tag in reversed(tags) if tag.group().startswith('<|speaker:') and tag.start() < cut), '')
+    return text[:cut].strip(), (continuation + text[cut:].strip()).strip()
 
 
 def join_wav(parts):
@@ -164,6 +174,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_result(*result)
 
     def do_POST(self):
+        if self.path == "/v1/audio/verify":
+            return self.verify_audio()
         if self.path != "/v1/audio/speech":
             self.error(404, "Unknown speech endpoint")
             return
@@ -186,17 +198,34 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("model") != "fish_audio_s2_pro":
             self.error(400, "Use model fish_audio_s2_pro")
             return
-        if body.get("voice") not in (None, "", "af_heart", "am_michael") or "voice_ref" in body or "reference_text" in body:
+        voices = body.get("voices")
+        if body.get("voice") not in (None, "", "af_heart", "am_michael") or "voice_ref" in body or "reference_text" in body or "options" in body:
             self.error(400, "Choose one of the configured synthetic voices: af_heart or am_michael")
             return
         voice = body.get("voice") or "af_heart"
+        text = body.get("input")
+        if not isinstance(text, str) or not text.strip():
+            self.error(400, "Input must be nonempty text")
+            return
+        if voices is not None:
+            if not isinstance(voices, list) or not 1 <= len(voices) <= 2 or any(v not in ("af_heart", "am_michael") for v in voices):
+                self.error(400, "Choose one or two configured synthetic voices")
+                return
+            tags = re.findall(r'<\|speaker:(\d+)\|>', text)
+            if not re.match(r'<\|speaker:\d+\|>', text) or any(int(tag) >= len(voices) for tag in tags):
+                self.error(400, "Speaker tags must reference the configured voice list")
+                return
         body = {
             "model": "fish_audio_s2_pro",
-            "input": body.get("input"),
+            "input": text,
             "response_format": "wav",
             "voice_ref": {"type": "path", "path": os.path.join(os.environ["FISH_VOICES"], voice + ".wav")},
             "reference_text": os.environ["FISH_REFERENCE_TEXT"],
         }
+        if voices is not None:
+            del body["voice_ref"]
+            del body["reference_text"]
+            body["options"] = {"multi_reference_cond": [{"audio": os.path.join(os.environ["FISH_VOICES"], v + ".wav"), "text": os.environ["FISH_REFERENCE_TEXT"]} for v in voices], "text_chunk_mode": "tag_aware"}
         status, content_type, audio = render(json.dumps(body).encode())
         if status == 200 and output_format == "mp3":
             try:
@@ -209,6 +238,30 @@ class Handler(BaseHTTPRequestHandler):
                 return
             content_type = "audio/mpeg"
         self.send_result(status, content_type, audio)
+
+    def verify_audio(self):
+        if os.environ.get("FISH_QUALITY_CHECK") != "1":
+            return self.error(404, "Speech verification is disabled")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 32 * 1024 * 1024:
+                return self.error(413, "Invalid verification request size")
+            request = json.loads(self.rfile.read(size))
+            wav = base64.b64decode(request["audio"], validate=True)
+            with wave.open(io.BytesIO(wav), "rb") as decoded:
+                if decoded.getnframes() / decoded.getframerate() > 180:
+                    return self.error(400, "Verification is limited to three minutes per clip")
+        except (ValueError, KeyError, TypeError, wave.Error, EOFError):
+            return self.error(400, "Invalid WAV verification input")
+        boundary = "voxloom-" + os.urandom(12).hex()
+        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\nvoxloom_asr\r\n'
+                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode() + wav + f'\r\n--{boundary}--\r\n'.encode()
+        with generation_lock, open(os.environ["FISH_GPU_LOCK"], "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not gpu_available(time.monotonic() + INFERENCE_TIMEOUT_SECONDS):
+                return self.error(503, "Timed out waiting for verification GPU")
+            result = upstream(GPU_PORT, "POST", "/v1/audio/transcriptions", body, f"multipart/form-data; boundary={boundary}")
+        self.send_result(*result)
 
 
 if __name__ == "__main__":
