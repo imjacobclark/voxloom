@@ -1,6 +1,10 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.voxloom.nativeNotebook;
+  productionAssets = pkgs.runCommand "voxloom-production-assets" { } ''
+    mkdir -p "$out"
+    cp ${../../assets/production/studio-theme.flac} "$out/studio-theme.flac"
+  '';
   # The deployed image is Open Notebook 1.16.0. Overlay only its matching source.
   upstream = pkgs.fetchFromGitHub {
     owner = "lfnovo";
@@ -75,7 +79,11 @@ in {
     enable = lib.mkEnableOption "native Open Notebook source research and podcast production extensions";
     webResearch = lib.mkEnableOption "independent web evidence for native podcast production";
     containerName = lib.mkOption { type = lib.types.str; default = "voxloom-notebook"; };
-    originalCue = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "Absolute path to an original instrumental cue available on the host."; };
+    originalCue = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = "${productionAssets}/studio-theme.flac";
+      description = "Absolute path to the instrumental cue. Defaults to the bundled original studio theme; null disables music.";
+    };
   };
   config = lib.mkIf cfg.enable {
     services.voxloom.settings.extraction.chapter_extractor = toString chapterExtractor;
@@ -84,7 +92,7 @@ in {
     services.voxloom.settings.notebook_library = lib.mkIf cfg.webResearch {
       web_research_command = toString webResearch;
     };
-    systemd.tmpfiles.rules = [ "d ${resetAuth} 0700 ${config.services.voxloom.user} ${config.services.voxloom.group} -" ] ++ lib.optional (cfg.originalCue != null) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
+    systemd.tmpfiles.rules = [ "d ${resetAuth} 0700 ${config.services.voxloom.user} ${config.services.voxloom.group} -" ] ++ lib.optional (cfg.originalCue != null && !lib.hasPrefix "${builtins.storeDir}/" cfg.originalCue) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
     virtualisation.oci-containers.containers.${cfg.containerName} = {
       volumes = (map (file: "${overlay}/${file}:/app/${file}:ro") files) ++ [
         "${overlay}/podcast_creator/nodes.py:/app/.venv/lib/python3.12/site-packages/podcast_creator/nodes.py:ro"
