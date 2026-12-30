@@ -8,6 +8,7 @@ GET /api/items/{itemId}?expanded=1 and /api/items/{itemId}/file/{ino}/download.
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -111,7 +112,7 @@ def abs_items(abs_api, library):
 def sync_one(books, abs_api, source, item, catalogue):
     book_id = source["id"]
     if already_has_audio(source):
-        return
+        return {'already_linked': True, 'linked_books': [member.get('id') for member in source.get('linkedBooks', [])]}
     expanded = abs_api.json(f"/api/items/{item['id']}?expanded=1")
     files = expanded["media"].get("audioFiles", [])
     if not files:
@@ -162,6 +163,7 @@ def sync_one(books, abs_api, source, item, catalogue):
     if not already_has_audio(verified):
         raise RuntimeError("BookOrbit did not expose the audiobook link after publishing")
     print(f"Linked BookOrbit book {book_id} to audiobook editions {editions}", flush=True)
+    return {'editions': editions}
 
 
 def main():
@@ -177,7 +179,7 @@ def main():
     if args.recover_library:
         catalogue = list(library_books(books, args.recover_library))
         ebooks = [card for card in catalogue if not audio_files(card)]
-        candidates = [(card["id"], args.recover_library, matching_item(items, card.get("title") or ""))
+        candidates = [(card["id"], args.recover_library, matching_item(items, card.get("title") or ""), None)
                       for card in ebooks if sum(normalized(other.get("title") or "") == normalized(card.get("title") or "") for other in ebooks) == 1]
     else:
         candidates = []
@@ -193,18 +195,36 @@ def main():
             if target_id and item is None:
                 print(f"Published ABS item for BookOrbit book {book_id} is not yet present; retrying", flush=True)
                 continue
-            candidates.append((book_id, library, item))
+            candidates.append((book_id, library, item, media.get('job_id')))
     catalogues = {}
     failed = False
-    for book_id, library, item in candidates:
+    trace_module = None
+    if os.environ.get('VOXLOOM_TRACE_HELPER'):
+        spec = importlib.util.spec_from_file_location('pipeline_trace', os.environ['VOXLOOM_TRACE_HELPER'])
+        trace_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(trace_module)
+    for book_id, library, item, job in candidates:
         if item is None:
             continue
+        trace = None
         try:
             if library not in catalogues:
                 catalogues[library] = list(library_books(books, library))
             source = books.json(f"/api/v1/books/{book_id}")
-            sync_one(books, abs_api, source, item, catalogues[library])
+            if trace_module and job:
+                trace_dir = Path(os.environ['VOXLOOM_TRACE_DIR']) / job
+                trace_marker = trace_dir / '.bookorbit-link-completed'
+                recorded = already_has_audio(source) and trace_marker.is_file()
+                if not recorded:
+                    trace = trace_module.TraceStep(job, 'BookOrbit audiobook connection', 'BookOrbit', input={'book_id':book_id,'audiobookshelf_item':item['id']})
+            result = sync_one(books, abs_api, source, item, catalogues[library])
+            if trace:
+                trace.finish(result)
+                if trace.path:
+                    trace_marker.touch()
         except (OSError, RuntimeError, ValueError) as error:
+            if trace:
+                trace.fail(error)
             print(f"Unable to link BookOrbit book {book_id}: {error}", flush=True)
             failed = True
     if failed:

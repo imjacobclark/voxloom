@@ -34,6 +34,8 @@ in
         ABS_LIBRARY_ID = cfg.settings.audiobookshelf.audiobook_library_id;
         CURL = "${pkgs.curl}/bin/curl";
         VOXLOOM_STATE_DIR = "/var/lib/${cfg.stateDirectoryName}";
+        VOXLOOM_TRACE_HELPER = toString ../../tools/voxloom-pipeline-trace.py;
+        VOXLOOM_TRACE_DIR = "${cfg.settings.storage.work_dir or ((cfg.settings.storage.data_dir or "/var/lib/${cfg.stateDirectoryName}") + "/work")}/.pipeline-traces";
       };
       serviceConfig = {
         Type = "oneshot";
