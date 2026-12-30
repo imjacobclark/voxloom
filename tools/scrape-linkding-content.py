@@ -18,7 +18,7 @@ profile = output / ".firefox-profile"
 profile.mkdir(mode=0o700, exist_ok=True)
 profile.chmod(0o700)
 RETRY_SECONDS = 6 * 60 * 60
-EXTRACTOR_VERSION = 3
+EXTRACTOR_VERSION = 4
 
 # innerText returns text from Firefox's rendered layout, including JavaScript-created
 # content. Keep semantic headings and body blocks, excluding unrelated navigation.
@@ -103,6 +103,26 @@ def visible_transcript(browser):
     raise ExtractionError('no_transcript', 'Video page has no publicly visible transcript')
 
 
+def switch_to_space(browser):
+    """Hugging Face Spaces publish their content inside a visible hosted app frame."""
+    current = urlsplit(browser.current_url)
+    if current.hostname != 'huggingface.co' or not current.path.startswith('/spaces/'):
+        return
+
+    def app_frame(driver):
+        for frame in driver.find_elements('css selector', 'iframe[src]'):
+            host = urlsplit(frame.get_attribute('src') or '').hostname or ''
+            if host.endswith('.hf.space') and frame.is_displayed():
+                return frame
+        return False
+
+    try:
+        frame = WebDriverWait(browser, 30).until(app_frame)
+        browser.switch_to.frame(frame)
+    except TimeoutException as error:
+        raise ExtractionError('load_timeout', 'Hugging Face Space did not expose its rendered app') from error
+
+
 def render(browser, entry):
     url = entry["url"]
     if urlsplit(url).scheme not in ("http", "https"):
@@ -112,6 +132,15 @@ def render(browser, entry):
     except TimeoutException:
         # Some pages leave background requests open. Continue if the document is rendered.
         browser.execute_script("window.stop()")
+    switch_to_space(browser)
+    try:
+        return render_document(browser, entry)
+    finally:
+        browser.switch_to.default_content()
+
+
+def render_document(browser, entry):
+    url = entry['url']
     try:
         WebDriverWait(browser, 45).until(lambda driver: driver.execute_script(
             "return document.readyState !== 'loading' && document.body && document.body.innerText.trim().length > 40"
