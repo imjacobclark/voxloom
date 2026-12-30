@@ -95,7 +95,19 @@ def main():
     domains = {a.lower() for a in request.get("authors", []) if re.fullmatch(r"[\w.-]+\.[a-z]{2,}", a, re.I)}
     seen = set()
     deadline = time.monotonic() + 480
-    browser = renderer.start_browser()
+    for attempt in range(3):
+        try:
+            browser = renderer.start_browser()
+            break
+        except WebDriverException as exc:
+            print(f"Firefox startup attempt {attempt + 1} failed: {exc.msg}", file=sys.stderr, flush=True)
+            if attempt == 2:
+                raise
+            # A failed launch can leave a locked profile. The research profile
+            # is private scratch, so use a new one for the next attempt.
+            renderer.profile = work / 'browser' / f'.firefox-profile-retry-{attempt + 1}'
+            renderer.profile.mkdir(mode=0o700, exist_ok=True)
+            time.sleep(3)
     try:
         for query in queries:
             try:

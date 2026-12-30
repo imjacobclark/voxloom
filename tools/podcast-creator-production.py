@@ -13,6 +13,23 @@ def replace(old, new):
     nodes = nodes.replace(old, new, 1)
 
 
+replace('from langchain_core.runnables import RunnableConfig', 'from langchain_core.runnables import RunnableConfig\nfrom langchain_core.exceptions import OutputParserException')
+replace('async def generate_outline_node(state:', '''async def _parse_native(model, parser, prompt, native):
+    for attempt in range(3 if native else 1):
+        result = await model.ainvoke(prompt)
+        content = clean_thinking_content(extract_text_content(result.content))
+        try:
+            return parser.invoke(content)
+        except OutputParserException:
+            if not native or attempt == 2:
+                raise
+            logger.warning("Podcast model returned invalid JSON; retrying this step")
+            prompt += "\\nReturn only the requested JSON object. Keep each response concise enough to finish within the output limit."
+
+
+async def generate_outline_node(state:''')
+replace('        result = await outline_model.ainvoke(prompt_text)\n        content = extract_text_content(result.content)\n        content = clean_thinking_content(content)\n        return outline_parser.invoke(content)', '        return await _parse_native(outline_model, outline_parser, prompt_text, "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"])')
+replace('        result = await transcript_model.ainvoke(prompt_text)\n        content = extract_text_content(result.content)\n        content = clean_thinking_content(content)\n        return validated_transcript_parser.invoke(content)', '        return await _parse_native(transcript_model, validated_transcript_parser, prompt_text, "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"])')
 replace('    outline_prompt = get_outline_prompter()\n    outline_prompt_text', '''    context = state["content"]
     if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
         from open_notebook.voxloom_dialogue import chapter_context
@@ -27,6 +44,7 @@ replace('        data = {\n            "briefing": state["briefing"],', '''     
         data = {
             "briefing": state["briefing"],''')
 replace('            "outline": outline,\n            "context": state["content"],', '            "outline": outline,\n            "context": context,')
+replace('            "transcript": transcript,', '            "transcript": transcript[-12:] if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"] else transcript,')
 replace('        result = await _invoke_and_parse(transcript_prompt_rendered)\n        transcript.extend(result.transcript)', '''        if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
             transcript_prompt_rendered += "\\nUse natural, varied turns and concrete examples. Optional delivery directions are [short pause], [emphasis], [thoughtfully], [chuckle]; never spell out a direction in spoken text. Follow the source chapter order."
         result = await _invoke_and_parse(transcript_prompt_rendered)

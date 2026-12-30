@@ -76,7 +76,7 @@ def memory_error(result):
 
 
 def split_input(text):
-    if not isinstance(text, str) or len(text) < 100:
+    if not isinstance(text, str) or len(text) < 40:
         return None
     # Prefer a sentence or clause boundary near the midpoint; otherwise use a word boundary.
     midpoint = len(text) // 2
@@ -137,16 +137,19 @@ def render_gpu(body, deadline):
         result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
         last_gpu_use = time.monotonic() if result[0] == 200 else 0.0
         worker_unavailable = result[0] == 502 and b"worker unavailable" in result[2]
-        if not memory_error(result) and not worker_unavailable:
+        # The native server sometimes returns a generic 500 after a CUDA
+        # allocation failure, with the actual error only in its journal.
+        if result[0] < 500:
             return result
         # A CUDA allocation failure can terminate the backend before it returns
         # an HTTP error. Both cases deserve the same bounded recovery.
-        pieces = split_input(text)
+        pieces = split_input(text) if memory_error(result) or worker_unavailable or result[0] == 500 else None
         if pieces and all(pieces):
             return render_pieces(payload, pieces, deadline)
         failures += 1
         if failures >= 3:
             return result
+        print(f"Fish CUDA request failed with HTTP {result[0]}; waiting for model eviction before retry", flush=True)
         time.sleep(min(GPU_IDLE_SECONDS + 5, max(0, deadline - time.monotonic())))
     return 503, "application/json", b'{"error":"Timed out waiting for Fish Audio GPU capacity"}'
 

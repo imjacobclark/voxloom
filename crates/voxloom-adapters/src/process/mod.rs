@@ -150,6 +150,25 @@ pub async fn run(
         }
     }
     let text = String::from_utf8_lossy(&tail);
+    // Terminal progress is often written to stderr after the actual error.
+    // Keep diagnostics rather than letting thousands of updates bury them.
+    let diagnostics = text
+        .split(['\r', '\n'])
+        .filter(|line| {
+            let line = line.trim();
+            !(line.contains('%')
+                && line.contains('/')
+                && line
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '.' | '%' | ':' | '/')))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = if status.success() || diagnostics.trim().is_empty() {
+        text.as_ref()
+    } else {
+        diagnostics.as_str()
+    };
     let text: String = text
         .chars()
         .rev()

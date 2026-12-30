@@ -498,7 +498,6 @@ impl NotebookLibrary {
             request = request.bearer_auth(key.expose());
         }
         let sources: Vec<Source> = self.send(request).await?;
-        let source_deadline = Instant::now() + Duration::from_secs(120);
         for (index, article) in articles.iter().enumerate() {
             let _ = tokio::fs::write(
                 progress,
@@ -548,6 +547,7 @@ impl NotebookLibrary {
             link.external_source_refs
                 .insert(article.url.clone(), id.clone());
             self.save_link(book, link).await?;
+            let source_deadline = Instant::now() + Duration::from_secs(300);
             let available = loop {
                 if self
                     .get_source(&id)
@@ -580,7 +580,9 @@ impl NotebookLibrary {
                     }
                 }
                 _ => {
-                    tracing::warn!(source = %id, "Supplementary source text was not available in time")
+                    return Err(error(format!(
+                        "Supplementary source {id} text was not available in time"
+                    )));
                 }
             }
         }
@@ -901,13 +903,10 @@ impl LinkedGenerator {
                 .await?;
         }
         if prepare_research && ctx.job.kind != JobKind::Audiobook {
-            if let Err(e) = self
-                .library
+            self.library
                 .web_research(ctx.book, &mut link, &progress)
-                .await
-            {
-                tracing::warn!(book = %ctx.book.id, error = %e.message, "supplementary web research unavailable; using the primary source");
-            }
+                .await?;
+            tracing::info!(book = %ctx.book.id, sources = link.external_source_ids.len(), "supplementary web research attached to notebook");
         }
         ctx.checkpoint.set(
             "notebook_external_source_ids",

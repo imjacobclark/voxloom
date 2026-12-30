@@ -1,10 +1,15 @@
 """Focused offline checks for native production helpers."""
 import importlib.util
+import base64
+import io
 import json
 import tempfile
+import time
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from zipfile import ZipFile
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,3 +68,33 @@ assert "https://example.org/replication" in section and "findings differ" in sec
 assert "Unrelated subject" not in section
 assert "Independent web evidence" in dialogue.chapter_context(balanced, 3)
 print("Verified independent evidence remains distinct from primary chapter order and relevant passages retain provenance.")
+
+pcm = b'\x01\x00' * 16000
+def verify_request(request, timeout):
+    data = base64.b64decode(json.loads(request.data)['audio'])
+    with wave.open(io.BytesIO(data), 'rb') as audio:
+        assert audio.getnframes() == 16000
+        assert audio.getframerate() == 16000
+        assert audio.readframes(16000) == pcm
+    return io.BytesIO(b'{"text":"A test"}')
+
+with patch.object(dialogue.subprocess, 'run', return_value=SimpleNamespace(stdout=pcm)), patch.object(dialogue.urllib.request, 'urlopen', side_effect=verify_request):
+    assert dialogue.verify('http://localhost/v1/audio/speech', None, 'A test', Path('test.mp3'))['passed']
+
+samples = io.BytesIO()
+with wave.open(samples, 'wb') as audio:
+    audio.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+    audio.writeframes(b'\x01\x00' * 12)
+calls = []
+def upstream(port, method, path, body):
+    calls.append(json.loads(body)['input'])
+    return (500, 'application/json', b'Internal Server Error') if len(calls) == 1 else (200, 'audio/wav', samples.getvalue())
+
+with patch.object(fish, 'gpu_available', return_value=True), patch.object(fish, 'upstream', side_effect=upstream):
+    text = 'One sentence. Another sentence. ' * 5
+    status, _, output = fish.render_gpu(json.dumps({'input': text}).encode(), time.monotonic() + 10)
+    assert status == 200 and len(calls) == 3
+    assert ' '.join(calls[1:]).split() == text.split()
+    with wave.open(io.BytesIO(output), 'rb') as audio:
+        assert audio.getnframes() == 24
+print('Verified exact WAV headers for speech verification and generic CUDA failure recovery.')

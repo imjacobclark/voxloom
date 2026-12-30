@@ -29,13 +29,14 @@ def chapter_context(content, segments, index=None):
             units.extend({**chapter, 'content': ' '.join(text_words[i*len(text_words)//pieces:(i+1)*len(text_words)//pieces])} for i in range(pieces))
     groups = [units[i * len(units) // middle:(i + 1) * len(units) // middle] for i in range(middle)]
     if index is None:
-        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]}: {n["content"][:700]}' for n in group) for i, group in enumerate(groups))
+        quota = min(700, max(100, 12000 // max(1, len(units))))
+        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]}: {n["content"][:quota]}' for n in group) for i, group in enumerate(groups))
         return outline + evidence_context(external, outline, overview=True)
     if index == 0 or index == segments - 1:
         overview = 'Source overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]}: {n["content"][:350]}' for n in chapters)
         return overview + evidence_context(external, overview, overview=True)
     group = groups[index-1]
-    quota = min(12000, 90000 // max(1, len(group)))
+    quota = min(8000, 18000 // max(1, len(group)))
     section = '\n\n'.join(f'{n["title"]}\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
     return section + evidence_context(external, section)
 
@@ -114,16 +115,15 @@ def words(text):
 
 
 def verify(url, key, expected, path):
-    wav = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 'wav', 'pipe:1'], capture_output=True, check=True).stdout
-    # The streaming WAV encoder uses unknown RIFF lengths on stdout; repair them.
+    pcm = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1'], capture_output=True, check=True).stdout
+    # Raw PCM has no streaming RIFF length sentinel. Write an exact header.
     import io
     import wave
-    with wave.open(io.BytesIO(wav), 'rb') as original:
-        buffer = io.BytesIO()
-        with wave.open(buffer, 'wb') as fixed:
-            fixed.setparams(original.getparams())
-            fixed.writeframes(original.readframes(original.getnframes()))
-        wav = buffer.getvalue()
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as fixed:
+        fixed.setparams((1, 2, 16000, 0, 'NONE', 'not compressed'))
+        fixed.writeframes(pcm)
+    wav = buffer.getvalue()
     headers = {'Content-Type': 'application/json'}
     if key:
         headers['Authorization'] = 'Bearer ' + key
