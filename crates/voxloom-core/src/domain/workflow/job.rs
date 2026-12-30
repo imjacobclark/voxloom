@@ -45,6 +45,7 @@ impl std::str::FromStr for JobId {
 pub enum JobKind {
     Audiobook,
     Podcast,
+    Research,
     /// One podcast episode per chapter.
     PodcastSeries,
 }
@@ -54,6 +55,7 @@ impl JobKind {
         match self {
             Self::Audiobook => "audiobook",
             Self::Podcast => "podcast",
+            Self::Research => "research",
             Self::PodcastSeries => "podcast_series",
         }
     }
@@ -64,6 +66,7 @@ impl std::str::FromStr for JobKind {
         match s {
             "audiobook" => Ok(Self::Audiobook),
             "podcast" => Ok(Self::Podcast),
+            "research" => Ok(Self::Research),
             "podcast_series" => Ok(Self::PodcastSeries),
             other => Err(ValidationError::Malformed {
                 field: "kind",

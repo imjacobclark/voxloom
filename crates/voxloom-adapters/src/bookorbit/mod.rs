@@ -110,6 +110,58 @@ impl BookOrbitSource {
         )?))
     }
 
+    pub fn paste_library(&self) -> u64 { self.library_ids[0] }
+
+    pub async fn paste_verified(&self, id: u64, marker: &str) -> Result<bool, StageError> {
+        let response = self.http.get(join(&self.base, &format!("/api/v1/books/{id}")))
+            .bearer_auth(self.key.expose()).send().await.map_err(http_err)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND { return Ok(false); }
+        if !response.status().is_success() { return Err(status_err(response.status())); }
+        let value: serde_json::Value = response.json().await.map_err(http_err)?;
+        Ok(value["description"].as_str().is_some_and(|s| s.contains(marker)) &&
+           value["files"].as_array().is_some_and(|files| files.iter().any(|f| f["format"] == "epub")))
+    }
+
+    pub async fn recover_paste(&self, marker: &str, filename: &str) -> Result<Option<u64>, StageError> {
+        let lib = self.paste_library();
+        let mut found = None;
+        for page in 0..MAX_PAGES {
+            let response = self.http.post(join(&self.base, &format!("/api/v1/libraries/{lib}/books")))
+                .bearer_auth(self.key.expose()).json(&json!({"pagination":{"page":page,"size":PAGE_SIZE}}))
+                .send().await.map_err(http_err)?;
+            if !response.status().is_success() { return Err(status_err(response.status())); }
+            let books: BooksPage = response.json().await.map_err(http_err)?;
+            for book in &books.items {
+                if Self::pick_ebook(book, false).is_none() { continue; }
+                let detail = self.http.get(join(&self.base, &format!("/api/v1/books/{}",book.id))).bearer_auth(self.key.expose()).send().await.map_err(http_err)?;
+                if detail.status() == reqwest::StatusCode::NOT_FOUND { continue; }
+                if !detail.status().is_success() { return Err(status_err(detail.status())); }
+                let value: serde_json::Value = detail.json().await.map_err(http_err)?;
+                let owns = value["description"].as_str().is_some_and(|s|s.contains(marker));
+                let pending = value["files"].as_array().is_some_and(|files|files.iter().any(|f| f["format"] == "epub" && f["filename"] == filename));
+                if owns || pending {
+                    if found.is_some() { return Err(StageError::permanent("Multiple EPUBs match pasted text provenance")); }
+                    found = Some(book.id);
+                }
+            }
+            if books.items.len() < PAGE_SIZE as usize { break; }
+        }
+        Ok(found)
+    }
+
+    pub async fn upload_paste(&self, path: &Path) -> Result<u64, StageError> {
+        let bytes = tokio::fs::read(path).await.map_err(|_| StageError::retryable("Cannot read prepared EPUB"))?;
+        let filename = path.file_name().and_then(|v| v.to_str()).ok_or_else(|| StageError::permanent("Invalid EPUB filename"))?;
+        let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.to_owned())
+            .mime_str("application/epub+zip").map_err(http_err)?;
+        let response = self.http.post(join(&self.base, &format!("/api/v1/libraries/{}/upload", self.paste_library())))
+            .bearer_auth(self.key.expose()).multipart(reqwest::multipart::Form::new().part("file", part))
+            .send().await.map_err(http_err)?;
+        if !response.status().is_success() { return Err(status_err(response.status())); }
+        let value: serde_json::Value = response.json().await.map_err(http_err)?;
+        value["bookId"].as_u64().ok_or_else(|| StageError::retryable("BookOrbit upload returned no book ID"))
+    }
+
     fn pick_ebook(card: &BookCard, skip_if_audiobook: bool) -> Option<&FileRef> {
         let fmt = |f: &FileRef| f.format.as_deref().map(str::to_ascii_lowercase);
         if skip_if_audiobook

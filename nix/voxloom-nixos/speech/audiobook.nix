@@ -14,6 +14,7 @@ let
     patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ./native-cuda.patch ./shared-fish-router.patch ./expressive-narration.patch ];
     postPatch = ''
       cp ${../../../tools/narration-direction.py} lib/classes/tts_engines/workers/voxloom_narration.py
+      cp ${../../../tools/voxloom-pipeline-trace.py} lib/classes/tts_engines/workers/voxloom_pipeline_trace.py
     '';
   };
   ebook = lib.getExe (
@@ -107,6 +108,8 @@ let
     export VOXLOOM_REQUIRE_CUDA=1
     export VOXLOOM_GPU_UUID=${lib.escapeShellArg fish.gpuUuid}
     export VOXLOOM_FISH_ROUTER=http://127.0.0.1:${toString fish.port}/v1/audio/speech
+    export VOXLOOM_TRACE_JOB=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$output")")
+    export VOXLOOM_TRACE_DIR="$(${pkgs.coreutils}/bin/dirname "$(${pkgs.coreutils}/bin/dirname "$output")")/.pipeline-traces"
     CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA
     if ! has_audio "$2"; then
       echo "ebook2audiobook did not produce an M4B; completed sentences will be resumed" >&2

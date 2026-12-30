@@ -30,6 +30,30 @@ dialogue = load('dialogue', ROOT / 'tools/voxloom-notebook-dialogue.py')
 fish = load('fish', ROOT / 'nix/voxloom-nixos/speech/fish-proxy.py')
 narration = load('narration', ROOT / 'tools/narration-direction.py')
 mastering = load('mastering', ROOT / 'tools/audio_mastering.py')
+paste = load('paste', ROOT / 'tools/paste-epub.py')
+native_trace = load('native_trace', ROOT / 'tools/voxloom-pipeline-trace.py')
+
+with tempfile.TemporaryDirectory() as directory:
+    import os
+    import uuid
+    from xml.etree import ElementTree as ET
+    root = Path(directory)
+    epub = root / 'pasted.epub'
+    paste.write_epub({'id':'a'*64, 'title':'<Example>', 'text':'First & second\n\n<literal markup>', 'author':None}, epub)
+    with ZipFile(epub) as archive:
+        assert archive.read('mimetype') == b'application/epub+zip'
+        body = ET.fromstring(archive.read('content.xhtml'))
+        assert 'First & second' in ''.join(body.itertext()) and '<literal markup>' in ''.join(body.itertext())
+        assert b'Voxloom pasted text' in archive.read('book.opf')
+    job = str(uuid.uuid4())
+    (root/job).mkdir()
+    with patch.dict(os.environ, {'VOXLOOM_TRACE_DIR': str(root)}):
+        step = native_trace.TraceStep(job, 'Research transformation', 'ollama/qwen', prompt=[{'role':'user','content':'fixture'}])
+        step.finish('Actual output')
+        assert len(list((root/job).glob('*.json'))) == 1
+        record = json.loads(next((root/job).glob('*.json')).read_text())
+        assert record['status'] == 'completed' and record['output'] == 'Actual output' and record['prompt'][0]['content'] == 'fixture'
+        assert native_trace.TraceStep('../outside','invalid').path is None
 
 with tempfile.TemporaryDirectory() as directory:
     book = Path(directory) / 'fixture.epub'

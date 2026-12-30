@@ -46,6 +46,7 @@ impl JobService {
             .ok_or_else(|| CoreError::NotFound(format!("profile {}", req.profile_id)))?;
         let expected = match req.kind {
             JobKind::Audiobook => crate::domain::configuration::ProfileKind::Audiobook,
+            JobKind::Research => crate::domain::configuration::ProfileKind::Research,
             JobKind::Podcast | JobKind::PodcastSeries => {
                 crate::domain::configuration::ProfileKind::Podcast
             }

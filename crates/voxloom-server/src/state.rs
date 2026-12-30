@@ -17,12 +17,14 @@ use crate::metrics::Metrics;
 pub const DEFAULT_AUDIOBOOK_PROFILE: &str = "default-audiobook";
 pub const DEFAULT_PODCAST_PROFILE: &str = "default-podcast";
 pub const DEFAULT_SERIES_PROFILE: &str = "default-podcast-series";
+pub const DEFAULT_RESEARCH_PROFILE: &str = "default-research";
 
 pub fn default_profile_for(kind: JobKind) -> &'static str {
     match kind {
         JobKind::Audiobook => DEFAULT_AUDIOBOOK_PROFILE,
         JobKind::Podcast => DEFAULT_PODCAST_PROFILE,
         JobKind::PodcastSeries => DEFAULT_SERIES_PROFILE,
+        JobKind::Research => DEFAULT_RESEARCH_PROFILE,
     }
 }
 
@@ -41,6 +43,7 @@ pub struct AppState {
     pub linkding_public: Option<(PathBuf, url::Url)>,
     pub bookorbit_public: Option<(String, url::Url)>,
     pub notebook_library: Option<Arc<voxloom_adapters::open_notebook::NotebookLibrary>>,
+    pub pastes: Option<Arc<crate::pastes::Pastes>>,
     pub jobs: JobService,
     pub sync: SyncService,
     pub books: Arc<dyn BookRepository>,
@@ -88,12 +91,17 @@ impl AppState {
     pub async fn sync_and_enqueue(
         &self,
     ) -> Result<(voxloom_core::application::SyncReport, usize), CoreError> {
+        let _paste_guard = match &self.pastes { Some(pastes) => Some(pastes.gate.lock().await), None => None };
+        let pasted = match &self.pastes { Some(pastes) => pastes.reconcile().await?, None => Vec::new() };
         let report = if self.notebook_library.is_some() {
             self.sync.sync_with_notebook_sources().await?
         } else {
             self.sync.sync().await?
         };
         let mut staged = std::collections::HashSet::new();
+        if let Some(pastes) = &self.pastes {
+            staged.extend(pasted.iter().filter_map(|p| pastes.external_id(p)));
+        }
         if let Some((mapping, _)) = &self.linkding_public {
             if let Some(directory) = mapping.parent() {
                 if let Ok(mut entries) = tokio::fs::read_dir(directory.join("replacements")).await {
@@ -123,7 +131,16 @@ impl AppState {
             }
         }
         let mut submitted = 0;
-        for book in &report.new_books {
+        let mut eligible = report.new_books.iter().map(|book| (*book, report.new_audiobook_books.contains(book))).collect::<Vec<_>>();
+        if let Some(pastes) = &self.pastes {
+            eligible.extend(pastes.deferred_jobs().await?);
+            if pasted.iter().any(|p| p.state=="uploading" && p.bookorbit_id.is_none()) {
+                pastes.save_deferred_jobs(&eligible).await?;
+                eligible.clear();
+            }
+        }
+        for (book, audiobook_eligible) in &eligible {
+            if self.books.get(book).await?.is_none() { continue; }
             if !staged.is_empty()
                 && self
                     .books
@@ -134,13 +151,17 @@ impl AppState {
                 continue;
             }
             for kind in &self.auto_generate {
-                if *kind == JobKind::Audiobook && !report.new_audiobook_books.contains(book) {
+                if *kind == JobKind::Audiobook && !audiobook_eligible {
                     continue;
                 }
                 if self.submit(*kind, *book, None, None).await?.1 {
                     submitted += 1;
                 }
             }
+        }
+        if let Some(pastes) = &self.pastes {
+            if !pasted.iter().any(|p| p.state=="uploading" && p.bookorbit_id.is_none()) && !pastes.deferred_jobs().await?.is_empty() { pastes.save_deferred_jobs(&[]).await?; }
+            submitted += pastes.schedule(self, &pasted).await?;
         }
         Ok((report, submitted))
     }

@@ -162,7 +162,8 @@ def verify(url, key, expected, path):
     return {'similarity': similarity, 'largest_omission': omissions, 'passed': bool(actual) and similarity >= 0.80 and omissions < 8}
 
 
-async def render_dialogue(transcript, voices, tts_config, output_dir):
+async def render_dialogue(transcript, voices, tts_config, output_dir, episode_name=None):
+    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode
     url = tts_config.get('base_url', '').rstrip('/')
     if not url:
         raise ValueError('Fish router base_url is missing')
@@ -180,6 +181,7 @@ async def render_dialogue(transcript, voices, tts_config, output_dir):
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
         target = clips / f'{index:05}-{digest}.mp3'
         for attempt in range(3):
+            trace = TraceStep(job_from_episode(episode_name), f'Fish speech batch {index + 1}', 'fish_audio_s2_pro', prompt=input_text, input={'voices': voice_ids, 'attempt': attempt + 1})
             try:
                 if not target.is_file():
                     await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)
@@ -190,8 +192,10 @@ async def render_dialogue(transcript, voices, tts_config, output_dir):
                     if not qa['passed']:
                         target.unlink()
                         raise RuntimeError('Speech verification did not match the expected transcript')
+                trace.finish({'clip': target.name, 'verification': qa if os.getenv('VOXLOOM_VERIFY_AUDIO') == '1' else None})
                 break
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError) as error:
+                trace.fail(error)
                 if attempt == 2:
                     raise
                 await asyncio.sleep(5)

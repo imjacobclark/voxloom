@@ -5,6 +5,7 @@ pub mod composition;
 pub mod config;
 pub mod error;
 pub mod metrics;
+pub mod pastes;
 pub mod reset;
 pub mod state;
 pub mod telemetry;
@@ -111,6 +112,25 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                 tokio::select! {
                     result = state.reset.reconcile_pending(&state) => { if let Err(e) = result { error!(error=%e,"Linkding reconciliation failed"); } },
                     _ = stop.changed() => break,
+                }
+                tokio::select! { _ = tokio::time::sleep(Duration::from_secs(15)) => {}, _ = stop.changed() => break }
+            }
+        });
+    }
+
+    if let Some(pastes) = app.state.pastes.clone() {
+        let state = app.state.clone();
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if !state.reset.paused() && !state.reset.maintaining() {
+                    if let Ok(true) = pastes.needs_sync(&state).await {
+                        let guard = state.reset.gate.read().await;
+                        if !state.reset.paused() && !state.reset.maintaining() {
+                            if let Err(e) = state.sync_and_enqueue().await { error!(error=%e, "paste reconciliation failed"); }
+                        }
+                        drop(guard);
+                    }
                 }
                 tokio::select! { _ = tokio::time::sleep(Duration::from_secs(15)) => {}, _ = stop.changed() => break }
             }

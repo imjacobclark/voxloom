@@ -1,0 +1,66 @@
+"""Record actual native Notebook invocations in the Voxloom trace directory."""
+import json
+import os
+import re
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def job_from_episode(name):
+    match = re.fullmatch(r'voxloom-([0-9a-f-]{36})(?:-\d+)?', name or '')
+    return match.group(1) if match else None
+
+
+def model_identity(model):
+    name = next((getattr(model, key) for key in ('model', 'model_name', 'model_id') if isinstance(getattr(model, key, None), str)), None)
+    provider = type(model).__module__.split('.')[0].removeprefix('langchain_')
+    return f'{provider}/{name}' if name else provider
+
+
+class TraceStep:
+    def __init__(self, job, stage, model=None, prompt=None, input=None):
+        self.path = None
+        root = os.getenv('VOXLOOM_TRACE_DIR')
+        if not root or not job:
+            return
+        try:
+            if str(uuid.UUID(job)) != job:
+                return
+        except (ValueError, TypeError):
+            return
+        directory = Path(root) / job
+        if not directory.is_dir() or directory.is_symlink():
+            return
+        step = str(uuid.uuid4())
+        self.path = directory / f'{step}.json'
+        self.value = {'id': step, 'stage': stage, 'model': model, 'prompt': prompt,
+                      'input': input, 'status': 'running', 'started_at': timestamp()}
+        self.persist()
+
+    def persist(self):
+        if not self.path:
+            return
+        try:
+            partial = self.path.with_suffix('.partial')
+            partial.write_text(json.dumps(self.value, ensure_ascii=False))
+            partial.replace(self.path)
+        except OSError:
+            # Trace persistence must not interrupt generation.
+            pass
+
+    def finish(self, output):
+        if self.path:
+            self.value.update(status='completed', output=output, finished_at=timestamp())
+            self.persist()
+
+    def fail(self, error, output=None):
+        if self.path:
+            self.value.update(status='failed', error=type(error).__name__, finished_at=timestamp())
+            if output is not None:
+                self.value['output'] = output
+            self.persist()

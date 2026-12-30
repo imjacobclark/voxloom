@@ -86,12 +86,15 @@ def main():
     author = ", ".join(a for a in request.get("authors", []) if not re.fullmatch(r"[\w.-]+\.[a-z]{2,}", a, re.I))[:100]
     # Send bibliographic metadata to the search engine, never private chapter text.
     topic = f"{title} {author}".strip()
-    if request.get("format") == "fiction":
+    if request.get('queries'):
+        queries = request['queries']
+    elif request.get("format") == "fiction":
         queries = [topic + " author interview literary analysis", topic + " independent reviews interpretation historical context"]
     else:
         queries = [topic + " authoritative evidence primary sources independent analysis",
                    topic + " criticism counterarguments limitations evidence"]
     found = []
+    search_log = []
     domains = {a.lower() for a in request.get("authors", []) if re.fullmatch(r"[\w.-]+\.[a-z]{2,}", a, re.I)}
     seen = set()
     deadline = time.monotonic() + 480
@@ -113,7 +116,11 @@ def main():
             try:
                 results = search(browser, query)
             except WebDriverException:
+                search_log.append({'query':query,'state':'failed','results':[]})
+                (work / 'search-log.json').write_text(json.dumps(search_log, ensure_ascii=False))
                 continue
+            search_log.append({'query':query,'state':'completed','results':results})
+            (work / 'search-log.json').write_text(json.dumps(search_log, ensure_ascii=False))
             added = 0
             for result in results:
                 if added >= 2 or len(found) >= 4 or time.monotonic() >= deadline:
@@ -133,7 +140,7 @@ def main():
                     parser = ReadableText()
                     parser.feed(rendered)
                     content = "".join(parser.parts).strip()
-                    keywords = terms(title)
+                    keywords = terms(query if request.get('queries') else title)
                     if keywords and not (keywords & terms(result["title"] + " " + content[:12000])):
                         continue
                     if len(content) < 350:

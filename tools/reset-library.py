@@ -69,6 +69,13 @@ def remove(path):
         shutil.rmtree(path)
 
 
+def clear_pipeline_traces(work):
+    traces = work / '.pipeline-traces'
+    if traces.is_dir():
+        for path in traces.iterdir():
+            remove(path)
+
+
 def notebook_inventory(notebook, db, state, identity_filter=None):
     known = {f'Voxloom ebook {source}:{external}': title for source, external, title in db.execute('SELECT source,external_id,title FROM books')}
     links = {}
@@ -349,6 +356,7 @@ def reconcile_article(config):
                 for job in inventory['jobs']:
                     if UUID.fullmatch(job):
                         remove(work / job)
+                        remove(work / '.pipeline-traces' / job)
                         if config.get('scratch'):
                             remove(Path(config['scratch']) / f'proc-{job}')
                             session = uuid.uuid5(uuid.NAMESPACE_URL, f'voxloom-production-v3/{job}')
@@ -441,6 +449,7 @@ def main(config):
             for path in work.iterdir():
                 if UUID.fullmatch(path.name) or path.name in ('.notebook-import', '.notebook-research', '.web-research'):
                     remove(path)
+            clear_pipeline_traces(work)
             if config.get('scratch'):
                 for path in Path(config['scratch']).glob('proc-*'):
                     remove(path)

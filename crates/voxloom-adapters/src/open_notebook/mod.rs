@@ -17,7 +17,7 @@ mod generator;
 mod library;
 
 pub use generator::{OpenNotebookConfig, OpenNotebookGenerator};
-pub use library::{LinkedGenerator, NotebookLibrary, NotebookLink};
+pub use library::{LinkedGenerator, NotebookLibrary, NotebookLink, ResearchOutput};
 
 use url::Url;
 use voxloom_core::ports::ProviderProbe;

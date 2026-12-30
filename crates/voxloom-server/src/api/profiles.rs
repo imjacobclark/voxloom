@@ -41,6 +41,7 @@ impl From<Profile> for ProfileDto {
             kind: match p.kind {
                 ProfileKind::Audiobook => "audiobook",
                 ProfileKind::Podcast => "podcast",
+                ProfileKind::Research => "research",
             }
             .into(),
             name: p.name,
@@ -103,6 +104,7 @@ pub async fn put_profile(
     let kind = match dto.kind.as_str() {
         "audiobook" => ProfileKind::Audiobook,
         "podcast" => ProfileKind::Podcast,
+        "research" => ProfileKind::Research,
         other => {
             return Err(ApiError::bad_request(format!(
                 "unknown profile kind `{other}`"

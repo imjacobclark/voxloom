@@ -46,5 +46,13 @@ with tempfile.TemporaryDirectory() as directory:
     assert json.loads(path.read_text()) == inventory
     assert not path.with_suffix('.partial').exists()
     assert (state / 'notebook-links/link.json').exists()
+    traces = state / '.pipeline-traces'
+    (traces / 'job').mkdir(parents=True)
+    (traces / 'job' / 'trace.json').write_text('{}')
+    (state / 'pastes').mkdir()
+    (state / 'pastes' / 'original.json').write_text('{"text":"original"}')
+    reset.clear_pipeline_traces(state)
+    assert traces.is_dir() and not list(traces.iterdir())
+    assert (state / 'pastes' / 'original.json').is_file()
 
 print('Verified generated source ownership, shared-source detachment and persistent cleanup inventory.')

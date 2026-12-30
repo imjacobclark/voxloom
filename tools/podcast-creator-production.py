@@ -14,22 +14,31 @@ def replace(old, new):
 
 
 replace('from langchain_core.runnables import RunnableConfig', 'from langchain_core.runnables import RunnableConfig\nfrom langchain_core.exceptions import OutputParserException')
-replace('async def generate_outline_node(state:', '''async def _parse_native(model, parser, prompt, native):
+replace('async def generate_outline_node(state:', '''async def _parse_native(model, parser, prompt, native, episode_name, stage):
+    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode, model_identity
     for attempt in range(3 if native else 1):
-        result = await model.ainvoke(prompt)
-        content = clean_thinking_content(extract_text_content(result.content))
+        trace = TraceStep(job_from_episode(episode_name) if native else None, stage, model_identity(model), prompt=prompt)
+        content = None
         try:
-            return parser.invoke(content)
-        except OutputParserException:
+            result = await model.ainvoke(prompt)
+            content = clean_thinking_content(extract_text_content(result.content))
+            parsed = parser.invoke(content)
+            trace.finish(content)
+            return parsed
+        except OutputParserException as error:
+            trace.fail(error, content)
             if not native or attempt == 2:
                 raise
             logger.warning("Podcast model returned invalid JSON; retrying this step")
             prompt += "\\nReturn only the requested JSON object. Keep each response concise enough to finish within the output limit."
+        except Exception as error:
+            trace.fail(error)
+            raise
 
 
 async def generate_outline_node(state:''')
-replace('        result = await outline_model.ainvoke(prompt_text)\n        content = extract_text_content(result.content)\n        content = clean_thinking_content(content)\n        return outline_parser.invoke(content)', '        return await _parse_native(outline_model, outline_parser, prompt_text, "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"])')
-replace('        result = await transcript_model.ainvoke(prompt_text)\n        content = extract_text_content(result.content)\n        content = clean_thinking_content(content)\n        return validated_transcript_parser.invoke(content)', '        return await _parse_native(transcript_model, validated_transcript_parser, prompt_text, "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"])')
+replace('        result = await outline_model.ainvoke(prompt_text)\n        content = extract_text_content(result.content)\n        content = clean_thinking_content(content)\n        return outline_parser.invoke(content)', '        return await _parse_native(outline_model, outline_parser, prompt_text, "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"], state["episode_name"], "Podcast outline")')
+replace('        result = await transcript_model.ainvoke(prompt_text)\n        content = extract_text_content(result.content)\n        content = clean_thinking_content(content)\n        return validated_transcript_parser.invoke(content)', '        return await _parse_native(transcript_model, validated_transcript_parser, prompt_text, "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"], state["episode_name"], "Podcast transcript review" if "Review this draft" in prompt_text else "Podcast transcript")')
 replace('    outline_prompt = get_outline_prompter()\n    outline_prompt_text', '''    context = state["content"]
     if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
         from open_notebook.voxloom_dialogue import chapter_context
@@ -59,7 +68,7 @@ replace('        result = await _invoke_and_parse(transcript_prompt_rendered)\n 
         transcript.extend(result.transcript)''')
 replace('    # Build retry decorator from configurable settings\n    configurable = config.get("configurable", {})\n    retry_cfg = get_retry_config(configurable)\n    tts_retry', '''    if tts_model == "fish_audio_s2_pro" and "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
         from open_notebook.voxloom_dialogue import render_dialogue
-        return {"audio_clips": await render_dialogue(transcript, voices, tts_config, output_dir)}
+        return {"audio_clips": await render_dialogue(transcript, voices, tts_config, output_dir, state["episode_name"])}
 
     # Build retry decorator from configurable settings
     configurable = config.get("configurable", {})

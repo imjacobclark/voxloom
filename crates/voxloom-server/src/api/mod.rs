@@ -24,6 +24,8 @@ pub mod jobs;
 pub mod linkding;
 pub mod media;
 pub mod profiles;
+pub mod pastes;
+pub mod pipeline;
 pub mod reset;
 
 #[derive(OpenApi)]
@@ -38,6 +40,8 @@ pub mod reset;
         media::list_media, linkding::add_bookmark,
         reset::status, reset::start,
         imports::list, imports::retry,
+        pastes::list, pastes::submit, pastes::retry,
+        pipeline::book, pipeline::step, pipeline::paste_step,
     ),
     components(schemas(
         crate::error::ErrorBody, crate::error::ErrorDetail,
@@ -49,6 +53,7 @@ pub mod reset;
         media::MediaDto, linkding::BookmarkRequest, linkding::BookmarkResponse,
         crate::reset::ResetStatus, reset::ResetRequest,
         imports::ImportRow, imports::Imports, imports::ImportAction,
+        pastes::PasteRequest, crate::pastes::Outputs,
     )),
     modifiers(&SecurityAddon),
 )]
@@ -158,6 +163,11 @@ pub fn router(state: AppState, cfg: &crate::config::ServerConfig) -> Router {
         .route("/linkding/bookmarks", post(linkding::add_bookmark))
         .route("/linkding/imports", get(imports::list))
         .route("/linkding/imports/{id}/retry", post(imports::retry))
+        .route("/content/pastes", get(pastes::list).post(pastes::submit))
+        .route("/content/pastes/{id}/retry", post(pastes::retry))
+        .route("/content/pastes/{id}/pipeline/{step}", get(pipeline::paste_step))
+        .route("/books/{id}/pipeline", get(pipeline::book))
+        .route("/jobs/{id}/pipeline/{step}", get(pipeline::step))
         .route("/media", get(media::list_media))
         .route("/library/reset", get(reset::status).post(reset::start))
         .route("/metrics", get(health::metrics))

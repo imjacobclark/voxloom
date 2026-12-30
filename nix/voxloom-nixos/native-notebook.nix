@@ -32,11 +32,15 @@ let
     cp ${../../tools/voxloom-notebook-production.py} "$out/open_notebook/voxloom_production.py"
     cp ${../../tools/voxloom-notebook-dialogue.py} "$out/open_notebook/voxloom_dialogue.py"
     cp ${../../tools/audio_mastering.py} "$out/open_notebook/voxloom_audio_mastering.py"
+    cp ${../../tools/voxloom-pipeline-trace.py} "$out/open_notebook/voxloom_pipeline_trace.py"
     cp ${../../tools/voxloom-notebook-reset.py} "$out/open_notebook/voxloom_reset.py"
     python3 -m compileall -q "$out"
   '';
   chapterExtractor = pkgs.writeShellScript "voxloom-extract-chapters" ''
     exec ${pkgs.python3}/bin/python3 ${../../tools/extract-epub-chapters.py} "$@"
+  '';
+  pasteEpub = pkgs.writeShellScript "voxloom-paste-epub" ''
+    exec ${pkgs.python3}/bin/python3 ${../../tools/paste-epub.py} "$@"
   '';
   browserPython = pkgs.python3.withPackages (ps: [ ps.selenium ]);
   resetCommand = pkgs.writeShellScript "voxloom-reset-library" ''
@@ -46,6 +50,7 @@ let
     exec ${pkgs.python3}/bin/python3 ${../../tools/reset-library.py} "$@"
   '';
   resetAuth = "/var/lib/${config.services.voxloom.stateDirectoryName}/reset-auth";
+  traceDir = "${config.services.voxloom.settings.storage.work_dir or ((config.services.voxloom.settings.storage.data_dir or "/var/lib/${config.services.voxloom.stateDirectoryName}") + "/work")}/.pipeline-traces";
   webResearch = pkgs.writeShellScript "voxloom-web-research" ''
     export VOXLOOM_FIREFOX=${lib.getExe pkgs.firefox}
     export VOXLOOM_GECKODRIVER=${lib.getExe pkgs.geckodriver}
@@ -56,6 +61,8 @@ let
   files = [
     "open_notebook/domain/notebook.py"
     "api/models.py"
+    "api/routers/transformations.py"
+    "open_notebook/graphs/transformation.py"
     "api/routers/notebooks.py"
     "api/routers/sources.py"
     "open_notebook/database/async_migrate.py"
@@ -72,6 +79,7 @@ let
     "open_notebook/voxloom_production.py"
     "open_notebook/voxloom_dialogue.py"
     "open_notebook/voxloom_audio_mastering.py"
+    "open_notebook/voxloom_pipeline_trace.py"
     "open_notebook/voxloom_reset.py"
   ];
 in {
@@ -87,18 +95,20 @@ in {
   };
   config = lib.mkIf cfg.enable {
     services.voxloom.settings.extraction.chapter_extractor = toString chapterExtractor;
+    services.voxloom.settings.storage.paste_epub_command = toString pasteEpub;
     services.voxloom.settings.storage.reset_command = toString resetCommand;
     services.voxloom.settings.storage.reset_scratch_dir = lib.mkIf config.services.voxloom.ebook2audiobook.enable "${config.services.voxloom.ebook2audiobook.directory}/tmp";
     services.voxloom.settings.notebook_library = lib.mkIf cfg.webResearch {
       web_research_command = toString webResearch;
     };
-    systemd.tmpfiles.rules = [ "d ${resetAuth} 0700 ${config.services.voxloom.user} ${config.services.voxloom.group} -" ] ++ lib.optional (cfg.originalCue != null && !lib.hasPrefix "${builtins.storeDir}/" cfg.originalCue) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
+    systemd.tmpfiles.rules = [ "d ${resetAuth} 0700 ${config.services.voxloom.user} ${config.services.voxloom.group} -" "d ${traceDir} 2770 ${config.services.voxloom.user} ${config.services.voxloom.group} -" ] ++ lib.optional (cfg.originalCue != null && !lib.hasPrefix "${builtins.storeDir}/" cfg.originalCue) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
     virtualisation.oci-containers.containers.${cfg.containerName} = {
       volumes = (map (file: "${overlay}/${file}:/app/${file}:ro") files) ++ [
         "${overlay}/podcast_creator/nodes.py:/app/.venv/lib/python3.12/site-packages/podcast_creator/nodes.py:ro"
         "${resetAuth}:/app/voxloom-reset-auth:ro"
+        "${traceDir}:/app/voxloom-pipeline-traces:rw"
       ] ++ lib.optional (cfg.originalCue != null) "${builtins.dirOf cfg.originalCue}:/app/voxloom-production-assets:ro";
-      environment = { VOXLOOM_VERIFY_AUDIO = if config.services.voxloom.fishAudio.qualityCheck then "1" else "0"; } // lib.optionalAttrs (cfg.originalCue != null) { VOXLOOM_ORIGINAL_CUE = "/app/voxloom-production-assets/${builtins.baseNameOf cfg.originalCue}"; };
+      environment = { VOXLOOM_TRACE_DIR = "/app/voxloom-pipeline-traces"; VOXLOOM_VERIFY_AUDIO = if config.services.voxloom.fishAudio.qualityCheck then "1" else "0"; } // lib.optionalAttrs (cfg.originalCue != null) { VOXLOOM_ORIGINAL_CUE = "/app/voxloom-production-assets/${builtins.baseNameOf cfg.originalCue}"; };
     };
   };
 }

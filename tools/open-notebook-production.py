@@ -33,10 +33,23 @@ edit('open_notebook/domain/notebook.py', [
     ('            command_id_str = str(command_id)\n            logger.info(\n                f"Embed source job submitted', '            command_id_str = str(command_id)\n            await repo_query("UPDATE $id SET embedding_command_id = $command", {"id": ensure_record_id(self.id), "command": command_id_str})\n            self.embedding_command_id = command_id_str\n            logger.info(\n                f"Embed source job submitted'),
 ])
 edit('api/models.py', [
+    ('class TransformationExecuteRequest(BaseModel):', 'class TransformationExecuteRequest(BaseModel):\n    voxloom_trace_job: Optional[str] = None\n    voxloom_trace_stage: Optional[str] = None'),
     ('class NotebookCreate(BaseModel):', 'class NotebookCreate(BaseModel):\n    voxloom_identity: Optional[str] = None'),
     ('class NotebookUpdate(BaseModel):', 'class NotebookUpdate(BaseModel):\n    voxloom_identity: Optional[str] = None'),
     ('class NotebookResponse(BaseModel):', 'class NotebookResponse(BaseModel):\n    voxloom_identity: Optional[str] = None'),
     ('class SourceResponse(BaseModel):\n    id: str', 'class SourceResponse(BaseModel):\n    embedding_command_id: Optional[str] = None\n    embedding_status: Optional[str] = None\n    id: str'),
+])
+edit('api/routers/transformations.py', [
+    ('config=dict(configurable={"model_id": model_id}),', 'config=dict(configurable={"model_id": model_id, "voxloom_trace_job": execute_request.voxloom_trace_job, "voxloom_trace_stage": execute_request.voxloom_trace_stage}),'),
+])
+edit('open_notebook/graphs/transformation.py', [
+    ('    transformation: Transformation = state["transformation"]\n\n    try:', '    transformation: Transformation = state["transformation"]\n    trace = None\n\n    try:'),
+    ('        response = await chain.ainvoke(payload)', '''        from open_notebook.voxloom_pipeline_trace import TraceStep, model_identity
+        trace = TraceStep(config.get("configurable", {}).get("voxloom_trace_job"), config.get("configurable", {}).get("voxloom_trace_stage") or transformation.title,
+                          model_identity(chain), prompt=[{"role":"system","content":system_prompt}, {"role":"user","content":content_str}])
+        response = await chain.ainvoke(payload)'''),
+    ('        return {\n            "output": cleaned_content,', '        if trace: trace.finish(cleaned_content)\n        return {\n            "output": cleaned_content,'),
+    ('    except OpenNotebookError:\n        raise\n    except Exception as e:', '    except OpenNotebookError as e:\n        if trace: trace.fail(e)\n        raise\n    except Exception as e:\n        if trace: trace.fail(e)'),
 ])
 edit('api/routers/notebooks.py', [
     ('                description=nb.get("description", ""),\n                archived=nb.get("archived", False),\n                created=str(nb.get("created", "")),\n                updated=str(nb.get("updated", "")),\n                source_count=nb.get("source_count", 0),\n                note_count=nb.get("note_count", 0),\n            )\n            for nb in result', '                description=nb.get("description", ""),\n                voxloom_identity=nb.get("voxloom_identity"),\n                archived=nb.get("archived", False),\n                created=str(nb.get("created", "")),\n                updated=str(nb.get("updated", "")),\n                source_count=nb.get("source_count", 0),\n                note_count=nb.get("note_count", 0),\n            )\n            for nb in result'),

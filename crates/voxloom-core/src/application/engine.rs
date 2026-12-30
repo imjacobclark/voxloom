@@ -127,6 +127,9 @@ impl Engine {
     }
 
     async fn publish(&self, ctx: StageContext<'_>) -> Result<(), StageError> {
+        if ctx.job.kind == crate::domain::workflow::JobKind::Research {
+            return Ok(());
+        }
         let (job_id, kind, book_id) = (ctx.job.id, ctx.job.kind, ctx.book.id);
         let duration = ctx
             .checkpoint

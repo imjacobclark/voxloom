@@ -365,6 +365,7 @@ impl MediaPublisher for AudiobookshelfPublisher {
         let target = match ctx.job.kind {
             JobKind::Audiobook => &self.audiobooks,
             JobKind::Podcast | JobKind::PodcastSeries => &self.podcasts,
+            JobKind::Research => return Err(StageError::permanent("Research has no audio to publish")),
         };
         let out_dir = self
             .work_root
@@ -377,6 +378,7 @@ impl MediaPublisher for AudiobookshelfPublisher {
             JobKind::Audiobook => ctx.book.title.as_str().to_owned(),
             JobKind::Podcast => format!("{} (Podcast)", ctx.book.title.as_str()),
             JobKind::PodcastSeries => format!("{} (Podcast Series)", ctx.book.title.as_str()),
+            JobKind::Research => return Err(StageError::permanent("Research has no audio to publish")),
         };
         let author = ctx.book.authors.join(", ");
         let mut form = Form::new()

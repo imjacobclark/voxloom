@@ -44,6 +44,7 @@ impl std::fmt::Display for ProfileId {
 pub enum ProfileKind {
     Audiobook,
     Podcast,
+    Research,
 }
 
 /// A named, reusable choice of language, models and voices.

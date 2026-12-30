@@ -32,7 +32,7 @@ use crate::config::{Config, GeneratorConfig, ProviderKind, SourceConfig};
 use crate::metrics::Metrics;
 use crate::state::{
     AppState, ProviderInfo, DEFAULT_AUDIOBOOK_PROFILE, DEFAULT_PODCAST_PROFILE,
-    DEFAULT_SERIES_PROFILE,
+    DEFAULT_SERIES_PROFILE, DEFAULT_RESEARCH_PROFILE,
 };
 use crate::worker::Worker;
 
@@ -146,6 +146,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
 
     // Book source.
     let max_bytes = config.storage.max_ebook_bytes;
+    let mut paste_source = None;
     let source: Arc<dyn BookSource> = match &config.source {
         SourceConfig::Folder { name, path } => {
             Arc::new(FolderSource::new(name.clone(), path.clone(), max_bytes))
@@ -169,8 +170,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
                 kind: "bookorbit".into(),
                 endpoint: base.to_string(),
             });
-            Arc::new(
-                BookOrbitSource::new(
+            let source = BookOrbitSource::new(
                     name.clone(),
                     base,
                     key,
@@ -178,8 +178,9 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
                     *skip_if_audiobook,
                     max_bytes,
                 )
-                .map_err(|e| BuildError::from(("bookorbit source", e)))?,
-            )
+                .map_err(|e| BuildError::from(("bookorbit source", e)))?;
+            paste_source = Some(source.clone());
+            Arc::new(source)
         }
     };
     SourceName::new(source.name()).map_err(|e| BuildError::from(("source name", e)))?;
@@ -225,10 +226,11 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         None
     };
     let wrap = |inner: Arc<dyn voxloom_core::ports::MediaGenerator>| -> Arc<dyn voxloom_core::ports::MediaGenerator> {
-        match &notebook_library {
+        let inner: Arc<dyn voxloom_core::ports::MediaGenerator> = match &notebook_library {
             Some(library) => Arc::new(LinkedGenerator { inner, library: library.clone(), work_root: work_dir.clone() }),
             None => inner,
-        }
+        };
+        Arc::new(voxloom_adapters::pipeline::TracedGenerator { inner, work: work_dir.clone() })
     };
     let mk = |g: &GeneratorConfig,
               label: &str,
@@ -281,6 +283,9 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         ))
     };
     let mut generators = GeneratorRegistry::new();
+    if notebook_library.is_some() {
+        generators = generators.with(JobKind::Research, wrap(Arc::new(open_notebook::ResearchOutput)));
+    }
     if let Some(g) = &config.generators.audiobook {
         generators = generators.with(
             JobKind::Audiobook,
@@ -332,9 +337,11 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         }
         None => Arc::new(NoPublisher),
     };
+    let publisher: Arc<dyn MediaPublisher> = Arc::new(voxloom_adapters::pipeline::TracedPublisher { inner: publisher, work: work_dir.clone() });
 
     // Seed default profiles (never overwriting operator edits).
     for p in [
+        default_profile(DEFAULT_RESEARCH_PROFILE, ProfileKind::Research, "Default research", false)?,
         default_profile(
             DEFAULT_AUDIOBOOK_PROFILE,
             ProfileKind::Audiobook,
@@ -437,6 +444,10 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
             })
             .transpose()?,
         notebook_library,
+        pastes: match (paste_source, config.storage.paste_epub_command.clone(), config.notebook_library.as_ref()) {
+            (Some(source), Some(command), Some(_)) => Some(Arc::new(crate::pastes::Pastes::new(config.storage.data_dir.join("pastes"), command, source, work_dir.clone()))),
+            _ => None,
+        },
         jobs: service.clone(),
         sync: SyncService {
             source,

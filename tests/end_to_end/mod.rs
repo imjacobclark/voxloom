@@ -98,6 +98,68 @@ async fn app(data: &Path, abs: &str, gen_extra: &str) -> App {
 }
 
 #[tokio::test]
+async fn pasted_content_is_deduplicated_and_research_releases_selected_outputs() {
+    use sha2::{Digest,Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use voxloom_core::{domain::workflow::{JobCommand,JobKind}, ports::{JobFilter,JobRepository}};
+    for (outputs, want) in [("both",2),("podcast",1),("audiobook",1),("research",0)] {
+        let server = mock_abs().await;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("token"); std::fs::write(&secret,"test-token").unwrap();
+        let packaging = dir.path().join("package.sh");
+        std::fs::write(&packaging,"#!/bin/sh\ncat >/dev/null\nprintf fixture > \"$1\"\n").unwrap();
+        std::fs::set_permissions(&packaging,std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uploaded = Arc::new(AtomicBool::new(false));
+        let status = uploaded.clone();
+        Mock::given(method("POST")).and(path("/api/v1/libraries/1/books")).respond_with(move |_: &wiremock::Request| {
+            let items = if status.load(Ordering::SeqCst) { json!([{"id":42,"title":"Pasted fixture","authors":[],"files":[{"id":7,"format":"epub"}]}]) } else { json!([]) };
+            ResponseTemplate::new(200).set_body_json(json!({"total":items.as_array().unwrap().len(),"items":items}))
+        }).mount(&server).await;
+        let status = uploaded.clone();
+        let uncertain = outputs == "research";
+        Mock::given(method("POST")).and(path("/api/v1/libraries/1/upload")).respond_with(move |_: &wiremock::Request| {
+            status.store(true, Ordering::SeqCst);
+            if uncertain { ResponseTemplate::new(500) } else { ResponseTemplate::new(200).set_body_json(json!({"bookId":42})) }
+        }).expect(1).mount(&server).await;
+        let marker = format!("Voxloom pasted text {:x}.",Sha256::digest(b"Original pasted fixture."));
+        Mock::given(method("GET")).and(path("/api/v1/books/42")).respond_with(ResponseTemplate::new(200).set_body_json(json!({"description":marker,"files":[{"id":7,"format":"epub"}]}))).mount(&server).await;
+        std::env::set_var("VOXLOOM_E2E_ABS_TOKEN","e2e-token");
+        let toml = config_toml(dir.path(),&server.uri(),"")
+            .replace("[storage]", &format!("[storage]\npaste_epub_command = \"{}\"",packaging.display()))
+            .replace("[worker]","[worker]\nauto_generate = [\"podcast\",\"audiobook\"]")
+            .replace(&format!("kind = \"folder\"\nname = \"fixtures\"\npath = \"{}\"",fixtures()),&format!("kind = \"bookorbit\"\nbase_url = \"{}\"\napi_key = {{ file = \"{}\" }}\nlibrary_ids = [1]",server.uri(),secret.display()))
+            + &format!("\n[providers.notebook]\nkind = \"open_notebook\"\nbase_url = \"{}\"\n[notebook_library]\nprovider = \"notebook\"\npublic_base_url = \"{}\"\n",server.uri(),server.uri());
+        let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+        let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+        let input = json!({"title":"Pasted fixture","text":"Original pasted fixture.","outputs":outputs});
+        let (status,paste) = call(&router,"POST","/api/v1/content/pastes",Some(input.clone())).await;
+        assert_eq!(status,StatusCode::ACCEPTED);
+        let (_,duplicate) = call(&router,"POST","/api/v1/content/pastes",Some(input)).await;
+        assert_eq!(paste["id"],duplicate["id"]);
+        app.state.sync_and_enqueue().await.unwrap();
+        if uncertain {
+            assert!(JobRepository::list(&app.state.store,&JobFilter::default()).await.unwrap().is_empty());
+            app.state.sync_and_enqueue().await.unwrap();
+        }
+        let jobs = JobRepository::list(&app.state.store,&JobFilter::default()).await.unwrap();
+        assert_eq!(jobs.len(),1); assert_eq!(jobs[0].kind,JobKind::Research);
+        let mut job = app.state.store.claim_next(chrono::Utc::now()).await.unwrap().unwrap();
+        for _ in 0..4 { job.apply(JobCommand::Advance,chrono::Utc::now()).unwrap(); job=app.state.store.save(&job).await.unwrap(); }
+        app.state.sync_and_enqueue().await.unwrap();
+        app.state.sync_and_enqueue().await.unwrap();
+        let jobs = JobRepository::list(&app.state.store,&JobFilter::default()).await.unwrap();
+        assert_eq!(jobs.len(),1+want);
+        let trace=voxloom_adapters::pipeline::Step::start(&app.state.work_dir,job.id,"Fixture trace",Some("local-model"),json!({"prompt":"test"}));
+        trace.finish(json!({"answer":"result"}));
+        let (_,pipeline)=call(&router,"GET",&format!("/api/v1/books/{}/pipeline",job.book_id),None).await;
+        let step=pipeline["jobs"].as_array().unwrap().iter().find(|j|j["job"]["id"]==job.id.to_string()).unwrap()["steps"][0]["id"].as_str().unwrap();
+        let (_,details)=call(&router,"GET",&format!("/api/v1/jobs/{}/pipeline/{step}",job.id),None).await;
+        assert_eq!(details["output"]["answer"],"result");
+    }
+}
+
+#[tokio::test]
 async fn linkding_import_status_exposes_failures_and_queues_explicit_retry() {
     let abs = mock_abs().await;
     let dir = tempfile::tempdir().unwrap();

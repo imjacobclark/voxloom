@@ -1,6 +1,6 @@
 --- a/lib/classes/tts_engines/workers/audiocpp_worker.py
 +++ b/lib/classes/tts_engines/workers/audiocpp_worker.py
-@@ -90,6 +90,32 @@
+@@ -90,6 +90,38 @@
      parser.add_argument('--music', action='store_true')
      parser.add_argument('--samplerate', type=int, default=24000)
      args = parser.parse_args()
@@ -8,7 +8,9 @@
 +        # Voxloom owns the configured synthetic voice and the CUDA model. Keep
 +        # the E2A sentence/checkpoint protocol, but share its queued OOM-safe router.
 +        proto.write(json.dumps({'ready': True, 'samplerate': args.samplerate, 'backend': 'cuda'}) + '\n')
++        from voxloom_pipeline_trace import TraceStep
 +        for line in sys.stdin:
++            trace = None
 +            try:
 +                req = json.loads(line)
 +                if req.get('op') != 'tts':
@@ -17,6 +19,8 @@
 +                from voxloom_narration import direct_narration
 +                body = json.dumps({'model': 'fish_audio_s2_pro', 'input': direct_narration(req['text']),
 +                                   'voice': 'studio_narrator', 'response_format': 'wav'}).encode()
++                trace = TraceStep(os.environ.get('VOXLOOM_TRACE_JOB'), 'Audiobook speech passage', 'fish_audio_s2_pro',
++                                  prompt=json.loads(body)['input'], input={'voice': 'studio_narrator'})
 +                request = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
 +                with urllib.request.urlopen(request, timeout=172800) as response:
 +                    audio = response.read()
@@ -25,7 +29,9 @@
 +                with open(req['file'], 'wb') as f:
 +                    f.write(audio)
 +                reply = {'ok': True, 'file': req['file']}
++                trace.finish({'audio_bytes': len(audio)})
 +            except Exception as e:
++                if trace: trace.fail(e)
 +                reply = {'ok': False, 'error': f'Fish Audio router: {e}', 'oom': False,
 +                         'server_exited': False, 'runaway': False}
 +            proto.write(json.dumps(reply) + '\n')
