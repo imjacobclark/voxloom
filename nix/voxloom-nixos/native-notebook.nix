@@ -27,6 +27,7 @@ let
     python3 ${../../tools/podcast-creator-production.py} creator "$out"
     cp ${../../tools/voxloom-notebook-production.py} "$out/open_notebook/voxloom_production.py"
     cp ${../../tools/voxloom-notebook-dialogue.py} "$out/open_notebook/voxloom_dialogue.py"
+    cp ${../../tools/audio_mastering.py} "$out/open_notebook/voxloom_audio_mastering.py"
     cp ${../../tools/voxloom-notebook-reset.py} "$out/open_notebook/voxloom_reset.py"
     python3 -m compileall -q "$out"
   '';
@@ -66,6 +67,7 @@ let
     "commands/podcast_commands.py"
     "open_notebook/voxloom_production.py"
     "open_notebook/voxloom_dialogue.py"
+    "open_notebook/voxloom_audio_mastering.py"
     "open_notebook/voxloom_reset.py"
   ];
 in {

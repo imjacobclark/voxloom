@@ -1,0 +1,12 @@
+--- a/lib/core.py
++++ b/lib/core.py
+@@ -6283,6 +6283,9 @@
+             if sentences_list is None:
+                 error = legends['msg_no_sentences_found']
+                 return _fail(error)
++            if os.environ.get('VOXLOOM_FISH_ROUTER') and session['tts_engine'] == 'fish_audio':
++                from lib.classes.tts_engines.workers.voxloom_narration import group_passages
++                sentences_list = group_passages(sentences_list)
+             block['sentences'] = sentences_list
+         blocks_current['blocks'] = blocks
+         session['blocks_current'] = blocks_current

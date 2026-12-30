@@ -1,6 +1,6 @@
 --- a/lib/classes/tts_engines/workers/audiocpp_worker.py
 +++ b/lib/classes/tts_engines/workers/audiocpp_worker.py
-@@ -90,6 +90,31 @@
+@@ -90,6 +90,32 @@
      parser.add_argument('--music', action='store_true')
      parser.add_argument('--samplerate', type=int, default=24000)
      args = parser.parse_args()
@@ -14,8 +14,9 @@
 +                if req.get('op') != 'tts':
 +                    raise ValueError('Expected a speech request')
 +                url = os.environ['VOXLOOM_FISH_ROUTER']
-+                body = json.dumps({'model': 'fish_audio_s2_pro', 'input': req['text'],
-+                                   'voice': 'af_heart', 'response_format': 'wav'}).encode()
++                from voxloom_narration import direct_narration
++                body = json.dumps({'model': 'fish_audio_s2_pro', 'input': direct_narration(req['text']),
++                                   'voice': 'studio_narrator', 'response_format': 'wav'}).encode()
 +                request = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
 +                with urllib.request.urlopen(request, timeout=172800) as response:
 +                    audio = response.read()

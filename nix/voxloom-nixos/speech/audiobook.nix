@@ -11,7 +11,10 @@ let
   source = pkgs.applyPatches {
     name = "ebook2audiobook-narration-source";
     src = audio.source;
-    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ./native-cuda.patch ./shared-fish-router.patch ];
+    patches = [ ./narration.patch ./inference-timeout.patch ./require-cuda.patch ./native-cuda.patch ./shared-fish-router.patch ./expressive-narration.patch ];
+    postPatch = ''
+      cp ${../../../tools/narration-direction.py} lib/classes/tts_engines/workers/voxloom_narration.py
+    '';
   };
   ebook = lib.getExe (
     pkgs.callPackage (audio.source + "/nix/package.nix") {
@@ -31,7 +34,7 @@ let
   '';
   engineArgs =
     if fish.enable then
-      "--tts_engine fish_audio --voice ${lib.escapeShellArg "${fish.directory}/fish/voices/af_heart.wav"}"
+      "--tts_engine fish_audio --voice ${lib.escapeShellArg "${fish.directory}/fish/voices/studio_narrator.wav"}"
     else
       "--tts_engine kokoro_tts";
   command = pkgs.writeShellScript "voxloom-audiobook" ''
@@ -48,15 +51,18 @@ let
     # The workflow ID is stable for the job, including across device changes and
     # daemon restarts. E2A resumes completed sentences from its own session.
     session=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$output")")
+    ${lib.optionalString (fish.enable && fish.gpuOnly) ''
+      session=$(${pkgs.python3}/bin/python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "voxloom-production-v3/" + sys.argv[1]))' "$session")
+    ''}
     mkdir -p "$(${pkgs.coreutils}/bin/dirname "$E2A_HOME")"
     exec 9>"$E2A_HOME.lock"
     ${pkgs.util-linux}/bin/flock 9
     # Adopt a legacy interrupted session only if its source copy is byte-identical
     # and newer than this job's input. Newly submitted regenerations get fresh IDs.
-    marker="$(${pkgs.coreutils}/bin/dirname "$output")/.ebook2audiobook-session"
+    marker="$(${pkgs.coreutils}/bin/dirname "$output")/.ebook2audiobook-session-v3"
     if [ -s "$marker" ]; then
       read -r session < "$marker"
-    elif [ ! -d "$E2A_HOME/tmp/proc-$session" ]; then
+    elif [ ! -d "$E2A_HOME/tmp/proc-$session" ] && ${if fish.enable && fish.gpuOnly then "false" else "true"}; then
       latest=""
       for previous in "$E2A_HOME"/tmp/proc-*/*/"$(${pkgs.coreutils}/bin/basename "$1")"; do
         [ -f "$previous" ] && [ "$previous" -nt "$1" ] || continue
@@ -108,7 +114,7 @@ let
     fi
     ${lib.optionalString cfg.nativeNotebook.enable ''
       if [ -s "$(${pkgs.coreutils}/bin/dirname "$output")/text/manifest.json" ]; then
-        ${pkgs.python3}/bin/python3 ${../../../tools/audiobook-production.py} \
+        PYTHONPATH=${../../../tools} ${pkgs.python3}/bin/python3 ${../../../tools/audiobook-production.py} \
           --ffmpeg ${pkgs.ffmpeg}/bin/ffmpeg --ffprobe ${pkgs.ffmpeg}/bin/ffprobe \
           --output "$output" --manifest "$(${pkgs.coreutils}/bin/dirname "$output")/text/manifest.json" \
           ${lib.optionalString fish.qualityCheck "--verify-url http://127.0.0.1:${toString fish.port}/v1/audio/verify"} \

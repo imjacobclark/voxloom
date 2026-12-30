@@ -46,11 +46,16 @@ replace('        data = {\n            "briefing": state["briefing"],', '''     
 replace('            "outline": outline,\n            "context": state["content"],', '            "outline": outline,\n            "context": context,')
 replace('            "transcript": transcript,', '            "transcript": transcript[-12:] if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"] else transcript,')
 replace('        result = await _invoke_and_parse(transcript_prompt_rendered)\n        transcript.extend(result.transcript)', '''        if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
-            transcript_prompt_rendered += "\\nUse natural, varied turns and concrete examples. Optional delivery directions are [short pause], [emphasis], [thoughtfully], [chuckle]; never spell out a direction in spoken text. Follow the source chapter order."
+            from open_notebook.voxloom_dialogue import DIRECTION_GUIDANCE
+            transcript_prompt_rendered += "\\n" + DIRECTION_GUIDANCE + " Follow the source chapter order."
         result = await _invoke_and_parse(transcript_prompt_rendered)
         if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
             draft = result.model_dump_json()
-            result = await _invoke_and_parse(transcript_prompt_rendered + "\\nReview this draft against the supplied research, remove unsupported claims, improve transitions, correct mistakes and return the revised transcript in the original JSON format: " + draft)
+            result = await _invoke_and_parse(transcript_prompt_rendered + "\\nReview this draft against the supplied research, remove unsupported claims, improve transitions, preserve natural reactions and expressive cues where appropriate, correct mistakes and return the revised transcript in the original JSON format: " + draft)
+            if i > 0 and result.transcript:
+                from open_notebook.voxloom_dialogue import TRANSITION_MARKER
+                first = result.transcript[0]
+                result.transcript[0] = first.model_copy(update={"dialogue": TRANSITION_MARKER + " " + first.dialogue})
         transcript.extend(result.transcript)''')
 replace('    # Build retry decorator from configurable settings\n    configurable = config.get("configurable", {})\n    retry_cfg = get_retry_config(configurable)\n    tts_retry', '''    if tts_model == "fish_audio_s2_pro" and "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
         from open_notebook.voxloom_dialogue import render_dialogue
@@ -60,6 +65,12 @@ replace('    # Build retry decorator from configurable settings\n    configurabl
     configurable = config.get("configurable", {})
     retry_cfg = get_retry_config(configurable)
     tts_retry''')
+replace('    validate_audio_gap_ms(gap_ms)\n\n    # Combine audio files', '''    validate_audio_gap_ms(gap_ms)
+    if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
+        from open_notebook.voxloom_dialogue import record_timeline
+        record_timeline(state["output_dir"], gap_ms)
+
+    # Combine audio files''')
 target = output / 'podcast_creator/nodes.py'
 target.parent.mkdir(parents=True, exist_ok=True)
 target.write_text(nodes)

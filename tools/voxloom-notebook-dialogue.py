@@ -11,7 +11,28 @@ import urllib.request
 from pathlib import Path
 
 
-ALLOWED_DIRECTIONS = {'short pause', 'pause', 'emphasis', 'thoughtfully', 'chuckle', 'laughing', 'curiously', 'warmly', 'sigh'}
+ALLOWED_DIRECTIONS = {
+    'short pause', 'pause', 'long pause', 'emphasis', 'thoughtfully', 'chuckle',
+    'laughing', 'curiously', 'warmly', 'sigh', 'genuinely surprised',
+    'slows down to explain', 'with quiet conviction', 'amused disbelief',
+    'thoughtful pause', 'with growing excitement', 'calmly', 'softly',
+    'confidently', 'with concern', 'skeptically', 'with a smile', 'in a lower voice',
+    'quickly', 'measured pace', 'with gentle emphasis', 'reflectively',
+    'with a brief laugh', 'earnestly', 'whispering', 'takes a breath',
+}
+STUDIO_VOICES = {'af_heart': 'studio_host_a', 'am_michael': 'studio_host_b'}
+TRANSITION_MARKER = '[voxloom transition]'
+DIRECTION_GUIDANCE = (
+    'Use Fish Audio performance cues in square brackets at meaningful moments, '
+    'placing them immediately before the phrase they affect. Vary the length of turns. '
+    'One host guides the audience with curious questions and concise summaries; the other '
+    'explains specific examples, challenges assumptions and admits uncertainty. Let each '
+    'respond to what the other actually said. Avoid repetitive agreement, forced laughter, '
+    'filler and theatrical narration. Use quiet pauses for difficult ideas. Choose sparingly '
+    'from these exact directions: ' + ', '.join(sorted(ALLOWED_DIRECTIONS)) + '. '
+    'Do not speak the directions, invent vocal reactions to serious topics, or add stage '
+    'directions that are not in this list.'
+)
 
 
 def chapter_context(content, segments, index=None):
@@ -80,19 +101,22 @@ def batches(transcript, voices):
     voice_ids = list(dict.fromkeys(voices.values()))
     if not voice_ids or len(voice_ids) > 2:
         raise ValueError('Fish dialogue supports one or two configured voices')
-    current, size = [], 0
+    current, size, transition = [], 0, False
     for turn in transcript:
+        starts_segment = turn.dialogue.startswith(TRANSITION_MARKER)
         text = clean_direction(turn.dialogue).strip()
         if not text:
             continue
         text = f'<|speaker:{voice_ids.index(voices[turn.speaker])}|>{text}'
-        if current and (len(current) >= 4 or size + len(text) > 650):
-            yield voice_ids, ' '.join(current)
-            current, size = [], 0
+        if current and (starts_segment or len(current) >= 6 or size + len(text) > 800):
+            yield voice_ids, ' '.join(current), transition
+            current, size, transition = [], 0, False
+        if starts_segment:
+            transition = True
         current.append(text)
         size += len(text)
     if current:
-        yield voice_ids, ' '.join(current)
+        yield voice_ids, ' '.join(current), transition
 
 
 def render_one(url, key, payload, target):
@@ -149,7 +173,9 @@ async def render_dialogue(transcript, voices, tts_config, output_dir):
     clips.mkdir(parents=True, exist_ok=True)
     paths = []
     report = []
-    for index, (voice_ids, input_text) in enumerate(batches(transcript, voices)):
+    timeline = []
+    voices = {speaker: STUDIO_VOICES.get(voice, voice) for speaker, voice in voices.items()}
+    for index, (voice_ids, input_text, transition) in enumerate(batches(transcript, voices)):
         payload = {'model': 'fish_audio_s2_pro', 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
         target = clips / f'{index:05}-{digest}.mp3'
@@ -170,10 +196,26 @@ async def render_dialogue(transcript, voices, tts_config, output_dir):
                     raise
                 await asyncio.sleep(5)
         paths.append(target)
+        timeline.append({'file': target.name, 'transition': transition})
     if not paths:
         raise RuntimeError('No dialogue rendered')
     # The native combiner reads all MP3s, including old mismatched clips.
     for stale in clips.glob('*.mp3'):
         if stale not in paths:
             stale.unlink()
+    (Path(output_dir) / 'mix-batches.json').write_text(json.dumps(timeline))
     return paths
+
+
+def record_timeline(output_dir, gap_ms):
+    from open_notebook.voxloom_audio_mastering import duration
+    directory = Path(output_dir)
+    manifest = directory / 'mix-batches.json'
+    if not manifest.is_file():
+        return
+    elapsed, transitions = 0.0, []
+    for clip in json.loads(manifest.read_text()):
+        if clip['transition']:
+            transitions.append(elapsed)
+        elapsed += duration('ffprobe', directory / 'clips' / clip['file']) + gap_ms / 1000
+    (directory / 'mix-timeline.json').write_text(json.dumps(transitions))

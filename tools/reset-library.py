@@ -10,6 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+import uuid
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
@@ -350,6 +351,8 @@ def reconcile_article(config):
                         remove(work / job)
                         if config.get('scratch'):
                             remove(Path(config['scratch']) / f'proc-{job}')
+                            session = uuid.uuid5(uuid.NAMESPACE_URL, f'voxloom-production-v3/{job}')
+                            remove(Path(config['scratch']) / f'proc-{session}')
                 fingerprint = hashlib.sha256(identity.encode()).hexdigest()
                 for folder in ('.notebook-import', '.notebook-research', '.web-research'):
                     remove(work / folder / fingerprint)

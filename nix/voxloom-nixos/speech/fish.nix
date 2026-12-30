@@ -13,6 +13,7 @@ let
   asrModel = "${runtime}/fish/qwen3-asr-0.6b-q8_0.gguf";
   gpu = fish.gpuUuid;
   referenceText = "The morning light filled the room as we opened a new book. Every page offers a chance to discover a different perspective and understand the world a little better.";
+  studioReferenceText = "Here's the surprising part. I thought the answer would be obvious, but the evidence changed my mind. Let's slow down and look at one concrete example. Imagine a room full of people approaching the same question in different ways. What would we discover if we listened carefully? That is where the story gets interesting.";
   archive = pkgs.fetchurl {
     url = "https://github.com/ROBERT-MCDOWELL/py-pkg/releases/download/audiocpp/audiocpp-server-linux-x64-cuda12.tar.gz";
     hash = "sha256-9smG8+s3Wa4cpM2q+6vn2r7lxPQkeRSN1ZUM/+IbcYs=";
@@ -185,9 +186,19 @@ in
             mv ${asrModel}.partial ${asrModel}
           fi
         ''}
-        for voice in af_heart am_michael; do
+        for voice in af_heart am_michael studio_host_a studio_host_b studio_narrator; do
+          source_voice="$voice"
+          reference_text=${lib.escapeShellArg referenceText}
+          case "$voice" in
+            studio_host_a) source_voice=af_bella ;;
+            studio_host_b) source_voice=am_puck ;;
+            studio_narrator) source_voice=bf_emma ;;
+          esac
+          case "$voice" in
+            studio_*) reference_text=${lib.escapeShellArg studioReferenceText} ;;
+          esac
           if ! ffprobe -v error "${voices}/$voice.wav" >/dev/null 2>&1; then
-            jq -n --arg voice "$voice" --arg input ${lib.escapeShellArg referenceText} \
+            jq -n --arg voice "$source_voice" --arg input "$reference_text" \
               '{model:"kokoro",voice:$voice,input:$input,response_format:"wav"}' |
               curl --fail --retry 20 --retry-all-errors --retry-delay 10 --max-time 300 \
                 -H 'Content-Type: application/json' --data-binary @- \
@@ -229,6 +240,7 @@ in
         FFMPEG = "${pkgs.ffmpeg}/bin/ffmpeg";
         FISH_VOICES = voices;
         FISH_REFERENCE_TEXT = referenceText;
+        FISH_STUDIO_REFERENCE_TEXT = studioReferenceText;
       };
       serviceConfig = {
         User = cfg.user;

@@ -22,8 +22,18 @@ GPU_ONLY = os.environ.get("FISH_GPU_ONLY") == "1"
 GPU_IDLE_SECONDS = 60
 INFERENCE_TIMEOUT_SECONDS = 172800
 MAX_REQUEST_BYTES = 1024 * 1024
+MAX_GPU_TEXT_BYTES = int(os.environ.get('FISH_MAX_TEXT_BYTES', '600'))
+LEGACY_VOICES = ('af_heart', 'am_michael')
+STUDIO_VOICES = ('studio_host_a', 'studio_host_b', 'studio_narrator')
+VOICES = LEGACY_VOICES + STUDIO_VOICES
 generation_lock = threading.Lock()
 last_gpu_use = 0.0
+
+
+def reference_text(voice):
+    if voice in STUDIO_VOICES:
+        return os.environ['FISH_STUDIO_REFERENCE_TEXT']
+    return os.environ['FISH_REFERENCE_TEXT']
 
 
 def available_gpu_memory():
@@ -129,7 +139,7 @@ def render_gpu(body, deadline):
     text = payload.get("input")
     # The DAC graph grows with generated duration. Bound each inference and
     # reassemble the original speech request in order before returning it.
-    pieces = split_input(text) if isinstance(text, str) and len(text) > 400 else None
+    pieces = split_input(text) if isinstance(text, str) and len(text.encode('utf-8')) > MAX_GPU_TEXT_BYTES else None
     if pieces and all(pieces):
         return render_pieces(payload, pieces, deadline)
     failures = 0
@@ -215,8 +225,8 @@ class Handler(BaseHTTPRequestHandler):
             self.error(400, "Use model fish_audio_s2_pro")
             return
         voices = body.get("voices")
-        if body.get("voice") not in (None, "", "af_heart", "am_michael") or "voice_ref" in body or "reference_text" in body or "options" in body:
-            self.error(400, "Choose one of the configured synthetic voices: af_heart or am_michael")
+        if body.get("voice") not in (None, "", *VOICES) or "voice_ref" in body or "reference_text" in body or "options" in body:
+            self.error(400, "Choose one of the configured synthetic voices")
             return
         voice = body.get("voice") or "af_heart"
         text = body.get("input")
@@ -224,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             self.error(400, "Input must be nonempty text")
             return
         if voices is not None:
-            if not isinstance(voices, list) or not 1 <= len(voices) <= 2 or any(v not in ("af_heart", "am_michael") for v in voices):
+            if not isinstance(voices, list) or not 1 <= len(voices) <= 2 or any(v not in VOICES for v in voices):
                 self.error(400, "Choose one or two configured synthetic voices")
                 return
             tags = re.findall(r'<\|speaker:(\d+)\|>', text)
@@ -236,12 +246,12 @@ class Handler(BaseHTTPRequestHandler):
             "input": text,
             "response_format": "wav",
             "voice_ref": {"type": "path", "path": os.path.join(os.environ["FISH_VOICES"], voice + ".wav")},
-            "reference_text": os.environ["FISH_REFERENCE_TEXT"],
+            "reference_text": reference_text(voice),
         }
         if voices is not None:
             del body["voice_ref"]
             del body["reference_text"]
-            body["options"] = {"multi_reference_cond": [{"audio": os.path.join(os.environ["FISH_VOICES"], v + ".wav"), "text": os.environ["FISH_REFERENCE_TEXT"]} for v in voices], "text_chunk_mode": "tag_aware"}
+            body["options"] = {"multi_reference_cond": [{"audio": os.path.join(os.environ["FISH_VOICES"], v + ".wav"), "text": reference_text(v)} for v in voices], "text_chunk_mode": "tag_aware"}
         status, content_type, audio = render(json.dumps(body).encode())
         if status == 200 and output_format == "mp3":
             try:

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 from urllib.request import Request, urlopen
+from audio_mastering import master
 
 
 def run(*args):
@@ -61,13 +62,9 @@ def main():
                 if not report[-1]['passed']:
                     raise RuntimeError(f'Chapter {expected["id"]} failed transcript verification')
     mastered = original.with_name('.mastered.m4b')
-    cmd = [args.ffmpeg, '-v', 'error', '-nostdin', '-y', '-i', str(original)]
-    if args.cue and Path(args.cue).is_file():
-        cmd += ['-i', args.cue, '-filter_complex', '[1:a]atrim=0:8,afade=t=out:st=6:d=2,volume=0.15[cue];[0:a][cue]amix=inputs=2:duration=first:normalize=0,loudnorm=I=-20:TP=-3:LRA=11[out]', '-map', '[out]']
-    else:
-        cmd += ['-map', '0:a:0', '-af', 'loudnorm=I=-20:TP=-3:LRA=11']
-    cmd += ['-map_metadata','0','-map_chapters','0','-c:a','aac','-b:a','96k',str(mastered)]
-    run(*cmd)
+    mix = master(args.ffmpeg, args.ffprobe, original, mastered, cue=args.cue,
+                 transitions=[float(chapter['start_time']) for chapter in chapters[1:]], audiobook=True)
+    (args.output.parent / 'mastering.json').write_text(json.dumps(mix, indent=2))
     checked = json.loads(run(args.ffprobe, '-v', 'error', '-show_chapters', '-of', 'json', str(mastered)))
     if len(checked.get('chapters', [])) != len(manifest):
         raise RuntimeError('Mastering lost chapter navigation')

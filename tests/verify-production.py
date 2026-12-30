@@ -3,6 +3,8 @@ import importlib.util
 import base64
 import io
 import json
+import subprocess
+import shutil
 import tempfile
 import time
 import wave
@@ -25,6 +27,8 @@ def load(name, file):
 extractor = load('chapter_extractor', ROOT / 'tools/extract-epub-chapters.py')
 dialogue = load('dialogue', ROOT / 'tools/voxloom-notebook-dialogue.py')
 fish = load('fish', ROOT / 'nix/voxloom-nixos/speech/fish-proxy.py')
+narration = load('narration', ROOT / 'tools/narration-direction.py')
+mastering = load('mastering', ROOT / 'tools/audio_mastering.py')
 
 with tempfile.TemporaryDirectory() as directory:
     book = Path(directory) / 'fixture.epub'
@@ -47,6 +51,16 @@ turns = [SimpleNamespace(speaker='Alex', dialogue='[thoughtfully] A test.'), Sim
 groups = list(dialogue.batches(turns, {'Alex':'af_heart', 'Jamie':'am_michael'}))
 assert len(groups) == 1 and 'invented direction' not in groups[0][1]
 assert '<|speaker:1|>' in groups[0][1]
+assert dialogue.clean_direction('[genuinely surprised] Really?') == '[genuinely surprised] Really?'
+marked = [turns[0], SimpleNamespace(speaker='Jamie', dialogue=dialogue.TRANSITION_MARKER + ' [with quiet conviction] Another test.')]
+segments = list(dialogue.batches(marked, {'Alex':'studio_host_a', 'Jamie':'studio_host_b'}))
+assert len(segments) == 2 and segments[1][2] and dialogue.TRANSITION_MARKER not in segments[1][1]
+original = ['How does this work?', 'Consider a small example.', 'The explanation follows.']
+assert ' '.join(narration.group_passages(original, 45)) == ' '.join(original)
+assert narration.direct_narration(original[0]) == '[curiously] ' + original[0]
+assert narration.direct_narration(original[1]) == '[slows down to explain] ' + original[1]
+assert narration.direct_narration(original[2]) == original[2]
+assert fish.MAX_GPU_TEXT_BYTES >= 400
 text = '<|speaker:0|>' + 'First sentence. ' * 15 + '<|speaker:1|>' + 'Second sentence. ' * 15
 first, second = fish.split_input(text)
 assert first.startswith('<|speaker:0|>') and second.startswith('<|speaker:1|>')
@@ -98,3 +112,20 @@ with patch.object(fish, 'gpu_available', return_value=True), patch.object(fish, 
     with wave.open(io.BytesIO(output), 'rb') as audio:
         assert audio.getnframes() == 24
 print('Verified exact WAV headers for speech verification and generic CUDA failure recovery.')
+
+if shutil.which('ffmpeg') and shutil.which('ffprobe'):
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        voice, cue = directory / 'voice.wav', directory / 'cue.wav'
+        # Distinct test signals for exercising the mixer, not production music.
+        for path, frequency, length in ((voice, 440, 12), (cue, 800, 8)):
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                            f'sine=frequency={frequency}:duration={length}', str(path)], check=True)
+        target = directory / 'podcast.mp3'
+        report = mastering.master('ffmpeg', 'ffprobe', voice, target, cue=cue)
+        assert report['music'] and report['cue_count'] == 2
+        assert abs(mastering.duration('ffprobe', target) - 12) < 0.25
+        target = directory / 'narration.m4b'
+        report = mastering.master('ffmpeg', 'ffprobe', voice, target, audiobook=True)
+        assert not report['music'] and report['target_lufs'] == -20
+    print('Verified two-pass mastering, optional cues, and unchanged spoken duration.')
