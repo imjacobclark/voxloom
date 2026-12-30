@@ -113,6 +113,9 @@ async fn futures_join(s: &AppState) -> Vec<voxloom_core::ports::HealthReport> {
     for p in s.probes.iter() {
         out.push(p.check().await);
     }
+    if let Some(linkding) = &s.linkding_bookmarks {
+        out.push(linkding.check().await);
+    }
     out
 }
 

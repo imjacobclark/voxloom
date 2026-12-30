@@ -12,8 +12,14 @@ let
     set -euo pipefail
     ${lib.getExe' config.services.linkding.package "linkding"} shell \
       --command ${lib.escapeShellArg "exec(compile(open('${../../tools/export-linkding-content.py}').read(), 'export-linkding-content.py', 'exec'))"}
-    exec ${lib.getExe pkgs.xvfb-run} -a -s "-screen 0 1600x1200x24" \
-      ${browserPython}/bin/python3 ${../../tools/scrape-linkding-content.py}
+    export VOXLOOM_RENDER_RUN="$(${pkgs.coreutils}/bin/date +%s%N)-$$"
+    if ${lib.getExe pkgs.xvfb-run} -a -s "-screen 0 1600x1200x24" \
+      ${browserPython}/bin/python3 ${../../tools/scrape-linkding-content.py}; then
+      exit 0
+    fi
+    # xvfb-run can fail its final kill after the renderer completed. Only
+    # accept a successful completion marker from this exact invocation.
+    ${lib.getExe pkgs.jq} -e --arg run "$VOXLOOM_RENDER_RUN" '.run == $run and .state == "ok"' "$VOXLOOM_LINKDING_EXPORT/render-health.json" > /dev/null
   '';
 in {
   options.services.voxloom.linkdingExport.enable = lib.mkEnableOption "render Linkding URLs in Firefox and import EPUBs into BookOrbit";
@@ -32,12 +38,14 @@ in {
     }];
     systemd.tmpfiles.rules = [
       "d ${cfg.settings.linkding.directory} 2770 linkding ${cfg.group} -"
+      "d ${cfg.settings.linkding.directory}/import-requests 2770 linkding ${cfg.group} -"
       "d /run/voxloom-linkding 2750 linkding ${cfg.group} -"
     ];
     services.voxloom.settings.linkding = {
       api_base_url = "http://127.0.0.1:${toString config.services.linkding.port}";
       api_token_file = tokenFile;
     };
+    services.voxloom.readWritePaths = [ cfg.settings.linkding.directory ];
     systemd.services.voxloom-linkding-token = {
       description = "Provision the Linkding bookmark API credential for Voxloom";
       wantedBy = [ "multi-user.target" ];
@@ -66,6 +74,7 @@ in {
       unitConfig.RequiresMountsFor = cfg.settings.linkding.directory;
       environment = {
         VOXLOOM_LINKDING_EXPORT = cfg.settings.linkding.directory;
+        VOXLOOM_LINKDING_OWNER = linkding.bookmarkOwner;
         VOXLOOM_FIREFOX = lib.getExe pkgs.firefox;
         VOXLOOM_GECKODRIVER = lib.getExe pkgs.geckodriver;
       };

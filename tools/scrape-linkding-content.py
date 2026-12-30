@@ -1,5 +1,6 @@
 """Render Linkding URLs in a real Firefox session, then export readable HTML."""
 import html
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ profile = output / ".firefox-profile"
 profile.mkdir(mode=0o700, exist_ok=True)
 profile.chmod(0o700)
 RETRY_SECONDS = 6 * 60 * 60
-EXTRACTOR_VERSION = 2
+EXTRACTOR_VERSION = 3
 
 # innerText returns text from Firefox's rendered layout, including JavaScript-created
 # content. Keep semantic headings and body blocks, excluding unrelated navigation.
@@ -29,16 +30,30 @@ const visible = element => {
       'nav, footer, aside, form, button, [aria-hidden=true], [role=navigation], [role=banner], [role=contentinfo], [role=dialog]'
     );
 };
-const candidates = Array.from(document.querySelectorAll('article, main, [role=main]')).filter(visible);
+const candidates = Array.from(document.querySelectorAll('article, main, [role=main], .markdown-body, [data-testid=tweetText], [itemprop=articleBody]')).filter(visible);
 const root = candidates.sort((a, b) => b.innerText.length - a.innerText.length)[0] || document.body;
 if (!root) return [];
 const blocks = Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,td,dt,dd'))
   .filter(el => visible(el) && !el.parentElement?.closest('p,li,pre,blockquote,td,dt,dd'))
   .map(el => [el.tagName.toLowerCase(), el.innerText.trim()])
   .filter(([, text]) => text);
-if (blocks.length) return blocks;
-return [['p', root.innerText.trim()]];
+if (blocks.length && blocks.map(x => x[1]).join(' ').length >= 80) return blocks;
+return root.innerText.trim().split(/\\n+/).filter(line => line.trim()).map(line => ['p', line.trim()]);
 """
+
+
+class ExtractionError(ValueError):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+
+
+def requests():
+    return {path.stem: load_json(path, {}) for path in (output / 'import-requests').glob('*.json')}
+
+
+def content_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def atomic_json(path, data):
@@ -65,6 +80,29 @@ def start_browser():
     return browser
 
 
+def visible_transcript(browser):
+    """Only accept actual transcript text exposed by the rendered video page."""
+    host = (urlsplit(browser.current_url).hostname or '').lower()
+    if not (host == 'youtu.be' or host == 'youtube.com' or host.endswith('.youtube.com')):
+        return None
+    transcript = "return Array.from(document.querySelectorAll('ytd-transcript-segment-renderer .segment-text, ytd-transcript-segment-renderer yt-formatted-string.segment-text')).map(x=>x.innerText.trim()).filter(Boolean)"
+    lines = browser.execute_script(transcript)
+    if not lines:
+        clicked = browser.execute_script("""
+          const buttons = Array.from(document.querySelectorAll('button, [role=button]'));
+          const button = buttons.find(b => b.getClientRects().length && /^(show transcript|transcript)$/i.test((b.innerText || b.getAttribute('aria-label') || '').trim()));
+          if (button) { button.click(); return true; } return false;
+        """)
+        if clicked:
+            try:
+                lines = WebDriverWait(browser, 20).until(lambda driver: driver.execute_script(transcript))
+            except TimeoutException:
+                lines = []
+    if lines:
+        return [('p', line) for line in lines]
+    raise ExtractionError('no_transcript', 'Video page has no publicly visible transcript')
+
+
 def render(browser, entry):
     url = entry["url"]
     if urlsplit(url).scheme not in ("http", "https"):
@@ -74,9 +112,14 @@ def render(browser, entry):
     except TimeoutException:
         # Some pages leave background requests open. Continue if the document is rendered.
         browser.execute_script("window.stop()")
-    WebDriverWait(browser, 30).until(lambda driver: driver.execute_script(
-        "return document.readyState !== 'loading' && document.body && document.body.innerText.trim().length > 40"
-    ))
+    try:
+        WebDriverWait(browser, 45).until(lambda driver: driver.execute_script(
+            "return document.readyState !== 'loading' && document.body && document.body.innerText.trim().length > 40"
+        ))
+    except TimeoutException:
+        # A slow SPA may expose its document even after the load event expires.
+        if not browser.execute_script("return Boolean(document.body && document.body.innerText.trim())"):
+            raise ExtractionError('load_timeout', 'Firefox did not render readable page text within the load window')
     # Let asynchronous rendering settle, and scroll to trigger lazy-loaded sections.
     time.sleep(3)
     for _ in range(12):
@@ -90,19 +133,21 @@ def render(browser, entry):
             break
     browser.execute_script("window.scrollTo(0, 0)")
     time.sleep(1)
-    blocks = browser.execute_script(EXTRACT)
     title = entry["title"] or browser.title or url
     if browser.title.strip().lower() in ("just a moment...", "access denied", "attention required! | cloudflare"):
-        raise ValueError("Page requires access verification")
+        raise ExtractionError('access_blocked', 'Page requires access verification')
+    blocks = visible_transcript(browser) or browser.execute_script(EXTRACT)
     rendered = []
+    substantive = []
     for tag, text in blocks:
         text = " ".join(text.split()) if tag != "pre" else text.strip()
         if not text or text == title:
             continue
         name = tag if tag in ("h1", "h2", "h3", "h4", "h5", "h6", "pre") else "p"
         rendered.append(f"<{name}>{html.escape(text)}</{name}>")
-    if sum(len(block) for block in rendered) < 100:
-        raise ValueError("No substantive rendered content")
+        substantive.append(text)
+    if len(' '.join(substantive)) < 45 or len(' '.join(substantive).split()) < 8:
+        raise ExtractionError('no_text', 'No substantive rendered content')
     return f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{html.escape(title)}</title></head><body><h1>{html.escape(title)}</h1>{"".join(rendered)}</body></html>'
 
 
@@ -110,13 +155,19 @@ def main():
     bookmarks = load_json(output / "bookmarks.json", [])
     cached = {entry["id"]: entry for entry in load_json(output / "manifest.json", [])}
     failures = load_json(output / "browser-failures.json", {})
+    requested = requests()
     manifest = {}
     pending = []
     for bookmark in bookmarks:
         entry = dict(bookmark, file=f'{bookmark["id"]}.html', extractor_version=EXTRACTOR_VERSION)
-        if cached.get(entry["id"]) == entry and (output / entry["file"]).is_file():
-            manifest[entry["id"]] = entry
+        old = cached.get(entry["id"], {})
+        request = requested.get(str(entry["id"]), {})
+        retry = request.get('nonce') and request.get('nonce') not in (old.get('request_nonce'), failures.get(str(entry['id']), {}).get('request_nonce'))
+        if old.get('url') == entry['url'] and old.get('title') == entry['title'] and (output / entry["file"]).is_file() and not (retry and (request.get('action') == 'refresh' or str(entry['id']) in failures)):
+            manifest[entry["id"]] = {**entry, 'render_hash': content_hash(output / entry['file']), 'request_nonce': old.get('request_nonce')}
         else:
+            if old and (output / old.get('file', '')).is_file():
+                manifest[entry['id']] = old
             pending.append(entry)
     atomic_json(output / "manifest.json", list(manifest.values()))
     if not pending:
@@ -127,7 +178,10 @@ def main():
         for entry in pending:
             key = str(entry["id"])
             failure = failures.get(key, {})
-            if failure.get("url") == entry["url"] and time.time() - failure.get("at", 0) < RETRY_SECONDS:
+            request = requested.get(key, {})
+            nonce = request.get('nonce')
+            fresh_request = nonce and nonce != failure.get('request_nonce') and nonce != cached.get(entry['id'], {}).get('request_nonce')
+            if not fresh_request and failure.get('extractor_version') == EXTRACTOR_VERSION and failure.get("url") == entry["url"] and time.time() < failure.get('next_retry', failure.get('at', 0) + RETRY_SECONDS):
                 continue
             try:
                 if browser is None:
@@ -137,13 +191,18 @@ def main():
                 temporary = path.with_suffix(".html.partial")
                 temporary.write_text(content, encoding="utf-8")
                 temporary.replace(path)
-                manifest[entry["id"]] = entry
+                manifest[entry["id"]] = {**entry, 'render_hash': content_hash(path), 'request_nonce': nonce}
                 failures.pop(key, None)
                 atomic_json(output / "manifest.json", list(manifest.values()))
                 print(f"Rendered Linkding bookmark {key} ({len(manifest)}/{len(bookmarks)} ready)", flush=True)
             except (WebDriverException, ValueError, OSError) as error:
-                failures[key] = {"url": entry["url"], "at": time.time()}
-                print(f"Firefox bookmark {key} did not produce readable content: {str(error)[:300]}", flush=True)
+                attempt = (failure.get('attempts', 0) if failure.get('url') == entry['url'] and not fresh_request else 0) + 1
+                reason = getattr(error, 'msg', None) or str(error).strip() or type(error).__name__
+                at = time.time()
+                kind = getattr(error, 'kind', 'browser_error')
+                delay = min(RETRY_SECONDS, 300 * 3 ** min(attempt - 1, 4))
+                failures[key] = {'url': entry['url'], 'at': at, 'next_retry': at + delay, 'attempts': attempt, 'kind': kind, 'reason': reason[:240], 'request_nonce': nonce, 'extractor_version': EXTRACTOR_VERSION}
+                print(f"Firefox bookmark {key} did not produce readable content: {kind}: {reason[:240]}", flush=True)
                 if isinstance(error, WebDriverException) and browser is not None:
                     try:
                         browser.quit()
@@ -159,4 +218,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+        atomic_json(output / 'render-health.json', {'state':'ok','at':time.time(),'run':os.environ.get('VOXLOOM_RENDER_RUN')})
+    except Exception as error:
+        atomic_json(output / 'render-health.json', {'state':'failed','at':time.time(),'run':os.environ.get('VOXLOOM_RENDER_RUN'),'reason':str(error)[:240]})
+        raise

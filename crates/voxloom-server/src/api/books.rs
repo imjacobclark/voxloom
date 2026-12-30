@@ -26,6 +26,7 @@ pub struct BookDto {
     pub bookorbit_url: Option<String>,
     pub notebook_url: Option<String>,
     pub notebook_source_url: Option<String>,
+    pub research_source_count: usize,
 }
 
 impl From<Book> for BookDto {
@@ -43,6 +44,7 @@ impl From<Book> for BookDto {
             bookorbit_url: None,
             notebook_url: None,
             notebook_source_url: None,
+            research_source_count: 0,
         }
     }
 }
@@ -99,6 +101,7 @@ async fn with_notebook(s: &AppState, book: Book, articles: &[ImportedArticle]) -
     if let Some(link) = link {
         dto.notebook_url = Some(link.notebook_url);
         dto.notebook_source_url = Some(link.source_url);
+        dto.research_source_count = link.external_source_ids.len();
     }
     dto
 }

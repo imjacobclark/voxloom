@@ -92,7 +92,7 @@ impl From<Job> for JobDto {
     }
 }
 
-async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
+pub(crate) async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
     let book_id = job.book_id;
     let mut dto: JobDto = job.into();
     if dto.notebook_url.is_none() {

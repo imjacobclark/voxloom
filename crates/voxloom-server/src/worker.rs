@@ -39,6 +39,7 @@ impl Worker {
         let permits = Arc::new(Semaphore::new(self.concurrency.max(1)));
         let mut running = JoinSet::new();
         let mut reset = self.reset.subscribe();
+        let mut maintenance = self.reset.subscribe_maintenance();
         while !*shutdown.borrow() {
             if self.reset.paused() {
                 running.abort_all();
@@ -47,12 +48,12 @@ impl Worker {
                 continue;
             }
             let now = self.clock.now();
-            if self.window.contains_hour(now.hour() as u8) {
+            if !self.reset.maintaining() && self.window.contains_hour(now.hour() as u8) {
                 while let Ok(permit) = permits.clone().try_acquire_owned() {
                     let Ok(guard) = self.reset.gate.clone().try_read_owned() else {
                         break;
                     };
-                    if self.reset.paused() {
+                    if self.reset.paused() || self.reset.maintaining() {
                         break;
                     }
                     match self.jobs.claim_next(now).await {
@@ -77,6 +78,7 @@ impl Worker {
                 () = tokio::time::sleep(self.poll) => {}
                 () = self.wake.notified() => {}
                 _ = reset.changed() => {}
+                _ = maintenance.changed() => {}
                 _ = shutdown.changed() => {}
             }
         }

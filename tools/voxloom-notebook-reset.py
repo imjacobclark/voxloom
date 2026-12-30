@@ -21,6 +21,11 @@ async def reset(request, token):
         raise HTTPException(403, 'Invalid Voxloom reset credential')
     source_ids = set(request.get('sources', []))
     note_ids = set(request.get('notes', []))
+    jobs = set(request['jobs']) if 'jobs' in request else None
+    if jobs is not None and any(not re.fullmatch(UUID, job) for job in jobs):
+        raise HTTPException(400, 'Invalid Voxloom job scope')
+    def selected_episode(name):
+        return bool(EPISODE.fullmatch(name or '')) and (jobs is None or name[8:44] in jobs)
     workers = []
     for proc in Path('/proc').iterdir():
         if not proc.name.isdigit():
@@ -42,7 +47,7 @@ async def reset(request, token):
         async with db_connection() as db:
             commands = await db.query('SELECT id, app, name, status, args.episode_name AS episode_name, args.source_id AS source_id, args.note_id AS note_id FROM command')
             matching = [row for row in commands if row.get('app') == 'open_notebook' and (
-                (row.get('name') == 'generate_podcast' and EPISODE.fullmatch(row.get('episode_name') or '')) or
+                (row.get('name') == 'generate_podcast' and selected_episode(row.get('episode_name'))) or
                 (row.get('name') in ('process_source', 'embed_source', 'run_transformation') and str(row.get('source_id')) in source_ids) or
                 (row.get('name') == 'embed_note' and str(row.get('note_id')) in note_ids))]
             kill = any(row.get('status') == 'running' for row in matching)
@@ -57,7 +62,7 @@ async def reset(request, token):
                 await db.delete(row['id'])
             episodes = await db.query('SELECT id, name, audio_file, production FROM episode')
             for episode in episodes:
-                if not EPISODE.fullmatch(episode.get('name') or ''):
+                if not selected_episode(episode.get('name')):
                     continue
                 audio = episode.get('audio_file') or ''
                 match = re.match(r'episodes/(' + UUID + r')/', audio)

@@ -188,9 +188,10 @@ def main():
             if source["source"] != "bookorbit":
                 continue
             library, book_id = map(int, source["external_id"].split(":"))
-            item = matching_item(items, source["title"])
-            if item and media.get("target_item_id") and item["id"] != media["target_item_id"]:
-                print(f"Ambiguous ABS publication for BookOrbit book {book_id}; skipping", flush=True)
+            target_id = media.get("target_item_id")
+            item = next((candidate for candidate in items if candidate['id'] == target_id), None) if target_id else matching_item(items, source["title"])
+            if target_id and item is None:
+                print(f"Published ABS item for BookOrbit book {book_id} is not yet present; retrying", flush=True)
                 continue
             candidates.append((book_id, library, item))
     catalogues = {}

@@ -19,6 +19,7 @@ use crate::state::AppState;
 
 pub mod books;
 pub mod health;
+pub mod imports;
 pub mod jobs;
 pub mod linkding;
 pub mod media;
@@ -36,6 +37,7 @@ pub mod reset;
         profiles::list_profiles, profiles::get_profile, profiles::put_profile,
         media::list_media, linkding::add_bookmark,
         reset::status, reset::start,
+        imports::list, imports::retry,
     ),
     components(schemas(
         crate::error::ErrorBody, crate::error::ErrorDetail,
@@ -46,6 +48,7 @@ pub mod reset;
         profiles::ProfileDto, profiles::SpeakerDto,
         media::MediaDto, linkding::BookmarkRequest, linkding::BookmarkResponse,
         crate::reset::ResetStatus, reset::ResetRequest,
+        imports::ImportRow, imports::Imports, imports::ImportAction,
     )),
     modifiers(&SecurityAddon),
 )]
@@ -153,6 +156,8 @@ pub fn router(state: AppState, cfg: &crate::config::ServerConfig) -> Router {
         )
         .route("/providers", get(health::providers))
         .route("/linkding/bookmarks", post(linkding::add_bookmark))
+        .route("/linkding/imports", get(imports::list))
+        .route("/linkding/imports/{id}/retry", post(imports::retry))
         .route("/media", get(media::list_media))
         .route("/library/reset", get(reset::status).post(reset::start))
         .route("/metrics", get(health::metrics))

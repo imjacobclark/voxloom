@@ -21,6 +21,7 @@ pub struct ResetStatus {
 pub struct ResetControl {
     pub gate: Arc<RwLock<()>>,
     pause: watch::Sender<bool>,
+    maintenance: watch::Sender<bool>,
     status: Mutex<ResetStatus>,
     path: PathBuf,
     command: Option<PathBuf>,
@@ -40,7 +41,10 @@ impl ResetControl {
             (
                 Some(_),
                 SourceConfig::Bookorbit {
-                    base_url, api_key, ..
+                    base_url,
+                    api_key,
+                    name,
+                    ..
                 },
                 Some(abs),
                 Some(notebook),
@@ -77,7 +81,7 @@ impl ResetControl {
                 Some(
                     json!({"state":config.storage.data_dir,"work":config.storage.work_dir(),"scratch":config.storage.reset_scratch_dir,"output_dirs":config.storage.reset_output_dirs,
                     "notebook_url":provider.base_url,"notebook_token":provider.api_key.as_ref().map(|k| k.resolve().map(|s| s.expose().to_owned())).transpose()?,
-                    "bookorbit_url":base_url,"bookorbit_token":api_key.resolve()?.expose(),"abs_url":abs.base_url,"abs_token":abs.api_token.resolve()?.expose(),
+                    "bookorbit_url":base_url,"bookorbit_token":api_key.resolve()?.expose(),"source_name":name,"linkding_dir":config.linkding.as_ref().map(|linkding| &linkding.directory),"abs_url":abs.base_url,"abs_token":abs.api_token.resolve()?.expose(),
                     "abs_libraries":[abs.audiobook_library_id,abs.podcast_library_id]}),
                 )
             }
@@ -95,9 +99,11 @@ impl ResetControl {
         };
         status.enabled = input.is_some();
         let (pause, _) = watch::channel(matches!(status.state.as_str(), "running" | "failed"));
+        let (maintenance, _) = watch::channel(false);
         Ok(Arc::new(Self {
             gate: Arc::new(RwLock::new(())),
             pause,
+            maintenance,
             status: Mutex::new(status),
             path,
             command,
@@ -110,6 +116,146 @@ impl ResetControl {
     }
     pub fn subscribe(&self) -> watch::Receiver<bool> {
         self.pause.subscribe()
+    }
+    pub fn maintaining(&self) -> bool {
+        *self.maintenance.borrow()
+    }
+    pub fn subscribe_maintenance(&self) -> watch::Receiver<bool> {
+        self.maintenance.subscribe()
+    }
+
+    /// Reconcile a single staged import between generation jobs. The worker
+    /// finishes unrelated active jobs before the exclusive maintenance gate.
+    pub async fn reconcile_pending(&self, app: &AppState) -> Result<(), String> {
+        if self.paused() || self.input.is_none() {
+            return Ok(());
+        }
+        if app.linkding_public.is_none() {
+            return Ok(());
+        }
+        let mut input = self.input.clone().ok_or("Reset command not configured")?;
+        let Some(directory) = input
+            .get("linkding_dir")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+        else {
+            return Ok(());
+        };
+        let mut entries = match tokio::fs::read_dir(directory.join("replacements")).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(|e| e.to_string())? {
+            if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let request: Value = serde_json::from_slice(
+                &tokio::fs::read(entry.path())
+                    .await
+                    .map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            if !matches!(
+                request["state"].as_str(),
+                Some("queued" | "running" | "published")
+            ) {
+                continue;
+            }
+            let id = request["id"]
+                .as_u64()
+                .ok_or("Invalid replacement bookmark ID")?;
+            input["replacement_id"] = json!(id);
+            self.maintenance.send_replace(true);
+            let result = async {
+                let _guard = self.gate.write().await;
+                if self.paused() {
+                    return Ok(());
+                }
+                let mut child = tokio::process::Command::new(
+                    self.command.as_ref().ok_or("Reset command missing")?,
+                )
+                .stdin(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+                let mut stdin = child
+                    .stdin
+                    .take()
+                    .ok_or("Reconciliation input unavailable")?;
+                stdin
+                    .write_all(&serde_json::to_vec(&input).map_err(|e| e.to_string())?)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                drop(stdin);
+                if !child.wait().await.map_err(|e| e.to_string())?.success() {
+                    return Err("Linkding replacement failed; see the import status".into());
+                }
+                app.sync_and_enqueue().await.map_err(|e| e.to_string())?;
+                // A previous interrupted replacement may already have been
+                // discovered, with its jobs held until ownership was verified.
+                let mut result: Value = serde_json::from_slice(
+                    &tokio::fs::read(entry.path())
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                if result["state"] == "published" {
+                    if let (Some(library), Some(id)) = (
+                        result["previous"]["library_id"].as_u64(),
+                        result["new_book_id"].as_u64(),
+                    ) {
+                        let external = format!("{library}:{id}");
+                        let mut found = false;
+                        for offset in (0..).step_by(500) {
+                            let page = app
+                                .books
+                                .list(500, offset)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            if let Some(book) = page
+                                .iter()
+                                .find(|book| book.external_id.as_str() == external)
+                            {
+                                for kind in &app.auto_generate {
+                                    app.submit(*kind, book.id, None, None)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                }
+                                found = true;
+                                break;
+                            }
+                            if page.len() < 500 {
+                                break;
+                            }
+                        }
+                        if !found {
+                            return Err(
+                                "Replacement EPUB is not yet visible in the source catalogue"
+                                    .into(),
+                            );
+                        }
+                    }
+                    result["state"] = json!("completed");
+                    let partial = entry.path().with_extension("partial");
+                    tokio::fs::write(
+                        &partial,
+                        serde_json::to_vec(&result).map_err(|e| e.to_string())?,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    tokio::fs::rename(partial, entry.path())
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            self.maintenance.send_replace(false);
+            app.wake.notify_waiters();
+            return result;
+        }
+        Ok(())
     }
     pub async fn status(&self) -> ResetStatus {
         let mut status = self.status.lock().await.clone();

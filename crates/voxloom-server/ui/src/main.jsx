@@ -50,7 +50,10 @@ function Status({ state }) {
 }
 
 function App() {
-  const [data, setData] = useState({ books: [], jobs: [], media: [], providers: [], reset: null })
+  const [data, setData] = useState({ books: [], jobs: [], media: [], providers: [], reset: null, imports: { enabled: false, entries: [] } })
+  const [importFilter, setImportFilter] = useState('all')
+  const [showImports, setShowImports] = useState(true)
+  const [importBusy, setImportBusy] = useState(null)
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('')
   const [kind, setKind] = useState('')
@@ -98,10 +101,10 @@ function App() {
   }
   const load = useCallback(async () => {
     try {
-      const [books, jobs, media, providers, reset] = await Promise.all([
-        allPages('/books'), allPages('/jobs'), api('/media'), api('/providers?check=true'), api('/library/reset')
+      const [books, jobs, media, providers, reset, imports] = await Promise.all([
+        allPages('/books'), allPages('/jobs'), api('/media'), api('/providers?check=true'), api('/library/reset'), api('/linkding/imports')
       ])
-      setData({ books, jobs, media, providers, reset })
+      setData({ books, jobs, media, providers, reset, imports })
       setUpdated(new Date())
       setError('')
     } catch (e) { setError(e.message) }
@@ -117,6 +120,18 @@ function App() {
     catch (e) { setError(e.message) }
     finally { setBusy(false) }
   }
+  async function retryImport(id, action) {
+    setImportBusy(id)
+    try { await api(`/linkding/imports/${id}/retry`, { method:'POST', body:JSON.stringify({ action }) }); await load() }
+    catch (e) { setError(e.message) }
+    finally { setImportBusy(null) }
+  }
+  const imports = [...data.imports.entries.map(item => ({...item, input:'Linkding'})), ...data.books.filter(book => !book.linkding_url).map(book => ({
+    id:book.id, input:'BookOrbit', title:book.title, render_state:'source', import_state:'imported', bookorbit_url:book.bookorbit_url, notebook_url:book.notebook_url, source_url:book.notebook_source_url,
+    research_sources:book.research_source_count, jobs:data.jobs.filter(job => job.book_id === book.id), media:data.media.filter(item => item.book_id === book.id), tags:[]
+  }))]
+  const needsAttention = item => item.render_state === 'failed' || item.import_state === 'failed' || item.jobs.some(job => job.state === 'failed')
+  const importRows = imports.filter(item => importFilter === 'all' || (importFilter === 'attention' && needsAttention(item)) || (importFilter === 'pending' && !needsAttention(item) && item.import_state !== 'removed' && (!item.source_url || item.jobs.some(job => ['queued',...running].includes(job.state)))) || (importFilter === 'linkding' && item.input === 'Linkding') || (importFilter === 'bookorbit' && item.input === 'BookOrbit'))
   const books = useMemo(() => new Map(data.books.map(book => [book.id, book])), [data.books])
   const jobs = data.jobs.filter(job => {
     const book = books.get(job.book_id)
@@ -176,6 +191,21 @@ function App() {
         <CardContent className="flex flex-wrap gap-2 px-5">
           {data.providers.map(p => <Badge key={p.name} variant="outline" title={p.detail || p.endpoint} className="px-3 py-1.5 font-medium"><span className={`mr-1 size-2 rounded-full ${p.healthy === true ? 'bg-emerald-500' : p.healthy === false ? 'bg-red-500' : 'bg-slate-400'}`} />{p.name}</Badge>)}
         </CardContent>
+      </Card>
+      <Card className="gap-4 py-5">
+        <CardHeader className="flex flex-wrap items-center justify-between gap-3 px-5 sm:flex-row">
+          <div><CardTitle className="text-lg">Content imports</CardTitle><p className="mt-1 text-sm text-muted-foreground">{data.imports.entries.length} Linkding bookmarks · {imports.filter(item => item.input === 'BookOrbit').length} BookOrbit ebooks · {imports.filter(item => item.source_url).length} searchable sources · {imports.filter(needsAttention).length} needing attention</p></div>
+          <div className="flex gap-2"><select aria-label="Filter imports" className="h-9 rounded-md border bg-card px-3 text-sm" value={importFilter} onChange={e=>setImportFilter(e.target.value)}><option value="all">All content</option><option value="attention">Needs attention</option><option value="pending">Pending</option><option value="linkding">Linkding</option><option value="bookorbit">BookOrbit</option></select><Button variant="outline" onClick={()=>setShowImports(!showImports)}>{showImports?'Hide':'Show'}</Button></div>
+        </CardHeader>
+        {data.imports.integration_error && <p className="px-5 text-sm text-destructive" role="status">Import service: {data.imports.integration_error}</p>}
+        {showImports && <CardContent className="px-0"><Table><TableHeader><TableRow><TableHead className="pl-5">Content</TableHead><TableHead>Extraction & import</TableHead><TableHead>Notebook & research</TableHead><TableHead>Generation & publication</TableHead><TableHead>Actions</TableHead></TableRow></TableHeader><TableBody>
+          {importRows.map(item => <TableRow key={`${item.input}-${item.id}`} className="align-top"><TableCell className="pl-5 min-w-56 max-w-80 whitespace-normal"><div className="font-medium">{item.title}</div><div className="mt-1 text-xs text-muted-foreground">{item.input}{item.archived ? ' · Archived' : ''}</div><div className="flex flex-wrap gap-1 mt-2"><Link href={item.linkding_url}>Bookmark</Link><Link href={item.url}>Original</Link><Link href={item.bookorbit_url}>BookOrbit</Link></div>{item.tags?.length > 0 && <p className="text-xs text-muted-foreground mt-2">{item.tags.join(', ')}</p>}</TableCell>
+            <TableCell className="min-w-44 max-w-64 whitespace-normal"><div className="flex flex-wrap gap-1"><Status state={item.render_state}/><Status state={item.import_state}/></div>{item.render_error && <p className="mt-2 text-xs text-destructive">{item.render_error}</p>}{item.import_error && <p className="mt-2 text-xs text-destructive">{item.import_error}</p>}{item.retry_at && <p className="mt-1 text-xs text-muted-foreground">Retry {new Date(item.retry_at*1000).toLocaleString()}</p>}</TableCell>
+            <TableCell className="min-w-44 whitespace-normal"><div className="flex gap-1 flex-wrap"><Link href={item.source_url}>Source</Link><Link href={item.notebook_url}>Notebook</Link></div><p className="mt-1 text-xs text-muted-foreground">{item.source_url ? `${item.research_sources || 0} supplementary sources` : 'Awaiting source'}</p></TableCell>
+            <TableCell className="min-w-48 whitespace-normal">{item.jobs.map(job => <div key={job.id} className="mb-2"><div className="flex gap-2 items-center"><span className="text-xs capitalize">{job.kind==='audiobook'&&item.input==='Linkding'?'read-aloud':job.kind}</span><Status state={job.state}/></div>{job.generation_progress&&<p className="text-xs mt-1 text-muted-foreground">{job.generation_progress}</p>}{job.failure&&<p className="text-xs mt-1 text-destructive">{job.failure.message?.slice(0,160)}</p>}{job.notebook_podcast_urls?.map(url=><Link key={url} href={url}>Notebook podcast</Link>)}</div>)}{item.media.map(media=><Link key={media.id} href={media.url}>{media.target} · {media.kind}</Link>)}</TableCell>
+            <TableCell>{item.input==='Linkding'&&item.import_state!=='removed'&&<div className="flex flex-col gap-1"><Button size="sm" variant="outline" disabled={resetting||importBusy===item.id} onClick={()=>retryImport(item.id,'retry')}>Retry import</Button><Button size="sm" variant="ghost" disabled={resetting||importBusy===item.id} onClick={()=>retryImport(item.id,'refresh')}>Refresh content</Button></div>}</TableCell></TableRow>)}
+          {!importRows.length&&<TableRow><TableCell colSpan={5} className="py-8 text-center text-muted-foreground">No matching content</TableCell></TableRow>}
+        </TableBody></Table></CardContent>}
       </Card>
       <Card className="gap-4 py-5">
         <CardHeader className="flex flex-wrap items-start justify-between gap-4 px-5 sm:flex-row">

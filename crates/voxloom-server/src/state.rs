@@ -93,8 +93,46 @@ impl AppState {
         } else {
             self.sync.sync().await?
         };
+        let mut staged = std::collections::HashSet::new();
+        if let Some((mapping, _)) = &self.linkding_public {
+            if let Some(directory) = mapping.parent() {
+                if let Ok(mut entries) = tokio::fs::read_dir(directory.join("replacements")).await {
+                    while let Ok(Some(entry)) = entries.next_entry().await {
+                        if entry.path().extension().and_then(|s| s.to_str()) != Some("json") {
+                            continue;
+                        }
+                        if let Ok(raw) = tokio::fs::read(entry.path()).await {
+                            if let Ok(replacement) =
+                                serde_json::from_slice::<serde_json::Value>(&raw)
+                            {
+                                if matches!(
+                                    replacement["state"].as_str(),
+                                    Some("queued" | "running" | "failed")
+                                ) {
+                                    if let (Some(library), Some(id)) = (
+                                        replacement["previous"]["library_id"].as_u64(),
+                                        replacement["new_book_id"].as_u64(),
+                                    ) {
+                                        staged.insert(format!("{library}:{id}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut submitted = 0;
         for book in &report.new_books {
+            if !staged.is_empty()
+                && self
+                    .books
+                    .get(book)
+                    .await?
+                    .is_some_and(|book| staged.contains(book.external_id.as_str()))
+            {
+                continue;
+            }
             for kind in &self.auto_generate {
                 if *kind == JobKind::Audiobook && !report.new_audiobook_books.contains(book) {
                     continue;

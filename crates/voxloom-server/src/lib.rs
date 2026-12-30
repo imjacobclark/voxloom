@@ -36,17 +36,18 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {
             let mut reset = state.reset.subscribe();
+            let mut maintenance = state.reset.subscribe_maintenance();
             loop {
-                if state.reset.paused() {
-                    tokio::select! { _ = reset.changed() => {}, _ = stop.changed() => break }
+                if state.reset.paused() || state.reset.maintaining() {
+                    tokio::select! { _ = reset.changed() => {}, _ = maintenance.changed() => {}, _ = stop.changed() => break }
                     continue;
                 }
                 let guard = state.reset.gate.read().await;
-                if state.reset.paused() {
+                if state.reset.paused() || state.reset.maintaining() {
                     drop(guard);
                     continue;
                 }
-                let result = tokio::select! { result = state.sync_and_enqueue() => Some(result), _ = reset.changed() => None, _ = stop.changed() => break };
+                let result = tokio::select! { result = state.sync_and_enqueue() => Some(result), _ = reset.changed() => None, _ = maintenance.changed() => None, _ = stop.changed() => break };
                 drop(guard);
                 match result {
                     Some(Ok((r, n))) if !r.new_books.is_empty() => info!(
@@ -61,6 +62,7 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                     () = tokio::time::sleep(Duration::from_secs(sync_every)) => {}
                     _ = stop.changed() => break,
                     _ = reset.changed() => {},
+                    _ = maintenance.changed() => {},
                 }
             }
         });
@@ -71,13 +73,14 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         let control = app.state.reset.clone();
         tokio::spawn(async move {
             let mut reset = control.subscribe();
+            let mut maintenance = control.subscribe_maintenance();
             loop {
-                if control.paused() {
-                    tokio::select! { _ = reset.changed() => {}, _ = stop.changed() => break }
+                if control.paused() || control.maintaining() {
+                    tokio::select! { _ = reset.changed() => {}, _ = maintenance.changed() => {}, _ = stop.changed() => break }
                     continue;
                 }
                 let guard = control.gate.read().await;
-                if control.paused() {
+                if control.paused() || control.maintaining() {
                     drop(guard);
                     continue;
                 }
@@ -87,13 +90,29 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
                     }
                     _ = stop.changed() => break,
                     _ = reset.changed() => {},
+                    _ = maintenance.changed() => {},
                 }
                 drop(guard);
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(sync_every.max(300))) => {}
                     _ = stop.changed() => break,
                     _ = reset.changed() => {},
+                    _ = maintenance.changed() => {},
                 }
+            }
+        });
+    }
+
+    if app.state.linkding_public.is_some() {
+        let state = app.state.clone();
+        let mut stop = stop_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    result = state.reset.reconcile_pending(&state) => { if let Err(e) = result { error!(error=%e,"Linkding reconciliation failed"); } },
+                    _ = stop.changed() => break,
+                }
+                tokio::select! { _ = tokio::time::sleep(Duration::from_secs(15)) => {}, _ = stop.changed() => break }
             }
         });
     }

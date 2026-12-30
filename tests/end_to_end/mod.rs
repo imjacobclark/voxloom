@@ -98,6 +98,44 @@ async fn app(data: &Path, abs: &str, gen_extra: &str) -> App {
 }
 
 #[tokio::test]
+async fn linkding_import_status_exposes_failures_and_queues_explicit_retry() {
+    let abs = mock_abs().await;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("linkding");
+    std::fs::create_dir(&input).unwrap();
+    std::fs::write(input.join("bookmarks.json"), serde_json::to_vec(&json!([{"id":2,"title":"Fixture","url":"https://example.org/article","tags":["reading"]}])).unwrap()).unwrap();
+    std::fs::write(input.join("browser-failures.json"), serde_json::to_vec(&json!({"2":{"url":"https://example.org/article","reason":"No visible text","next_retry":100.0,"attempts":2}})).unwrap()).unwrap();
+    std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
+    let toml = config_toml(dir.path(), &abs.uri(), "") + &format!("\n[linkding]\ndirectory = \"{}\"\npublic_base_url = \"https://bookmarks.example.org\"\n",input.display());
+    let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+    let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+    let (status, body) = call(&router, "GET", "/api/v1/linkding/imports", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["entries"][0]["render_state"], "failed");
+    assert_eq!(body["entries"][0]["render_error"], "No visible text");
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/linkding/imports/2/retry",
+        Some(json!({"action":"refresh"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(input.join("import-requests/2.json")).unwrap())
+            .unwrap();
+    assert_eq!(request["action"], "refresh");
+    let (status, _) = call(
+        &router,
+        "POST",
+        "/api/v1/linkding/imports/999/retry",
+        Some(json!({"action":"retry"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn library_reset_requires_explicit_confirmation_and_resumes_once() {
     use std::os::unix::fs::PermissionsExt;
     let abs = mock_abs().await;

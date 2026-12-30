@@ -39,6 +39,34 @@ impl BookmarkClient {
         })
     }
 
+    pub async fn check(&self) -> voxloom_core::ports::HealthReport {
+        let started = std::time::Instant::now();
+        let (ok, detail) = match tokio::fs::read_to_string(&self.token_file).await {
+            Ok(token) if !token.trim().is_empty() => match self
+                .http
+                .get(join(&self.base, "/api/bookmarks/"))
+                .query(&[("limit", 1)])
+                .header("Authorization", format!("Token {}", token.trim()))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            {
+                Ok(response) => (
+                    response.status().is_success(),
+                    format!("HTTP {}", response.status().as_u16()),
+                ),
+                Err(_) => (false, "Linkding API request failed".into()),
+            },
+            _ => (false, "Linkding API credential unavailable".into()),
+        };
+        voxloom_core::ports::HealthReport {
+            name: "linkding".into(),
+            ok,
+            detail,
+            latency_ms: started.elapsed().as_millis() as u64,
+        }
+    }
+
     pub async fn save(&self, url: &str, tags: Vec<String>) -> Result<Bookmark, StageError> {
         let _guard = self.save_guard.lock().await;
         let token = tokio::fs::read_to_string(&self.token_file)

@@ -1,13 +1,18 @@
 """Build EPUBs from rendered Linkding pages and import them into BookOrbit."""
 from datetime import datetime, timezone
 import html
+import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
+import time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 import zipfile
+import xml.etree.ElementTree as ET
 
 
 def write_epub(article, source, destination):
@@ -17,6 +22,8 @@ def write_epub(article, source, destination):
     url = html.escape(article["url"])
     author = html.escape(urlsplit(article["url"]).hostname or "Linkding")
     marker = f'Voxloom Linkding bookmark {article["id"]}'
+    revision = article.get('revision')
+    provenance = f'{marker}. Original URL: {url}' + (f'. Revision: {revision}.' if revision else '')
     identifier = f'urn:voxloom:linkding:{article["id"]}'
     modified = datetime.fromtimestamp(source.stat().st_mtime, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     files = {
@@ -26,7 +33,7 @@ def write_epub(article, source, destination):
 <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
 <dc:identifier id="publication-id">{identifier}</dc:identifier><dc:title>{title}</dc:title>
 <dc:creator>{author}</dc:creator><dc:language>und</dc:language><dc:source>{url}</dc:source>
-<dc:subject>Linkding</dc:subject><dc:description>{marker}. Original URL: {url}</dc:description>
+<dc:subject>Linkding</dc:subject><dc:description>{provenance}</dc:description>
 <meta property="dcterms:modified">{modified}</meta></metadata>
 <manifest><item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>
 <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest>
@@ -60,6 +67,14 @@ class BookOrbit:
         with urlopen(request, timeout=120) as response:
             return json.load(response)
 
+    def detail(self, book_id):
+        try:
+            return self.request(f'/api/v1/books/{book_id}')
+        except HTTPError as error:
+            if error.code == 404:
+                return None
+            raise
+
     def catalogue(self):
         page = 0
         while True:
@@ -78,55 +93,154 @@ class BookOrbit:
             raise RuntimeError("BookOrbit EPUB upload failed: " + response.stdout[:300])
         return int(json.loads(response.stdout)["bookId"])
 
-    def recover(self, catalogue, article, filename):
+    def recover(self, catalogue, article, filename, allow_legacy=True):
         marker = f'Voxloom Linkding bookmark {article["id"]}.'
         candidates = []
         for book in catalogue:
-            if book.get("title") != article["title"] and not any(file.get("filename") == filename for file in book.get("files", [])):
+            if not any(file.get('format') == 'epub' for file in book.get('files', [])):
                 continue
             detail = self.request(f"/api/v1/books/{book['id']}")
-            if marker in (detail.get("description") or "") or any(file.get("filename") == filename for file in detail.get("files", [])):
+            description = detail.get('description') or ''
+            revision = article.get('revision')
+            if marker in description and (not revision or f'Revision: {revision}.' in description or (allow_legacy and 'Revision:' not in description and description.rstrip().endswith(f'Original URL: {article["url"]}'))):
                 candidates.append(int(book["id"]))
         if len(candidates) > 1:
             raise RuntimeError("Multiple BookOrbit EPUBs match the same Linkding bookmark")
         return candidates[0] if candidates else None
 
 
+def revision_for(article, source):
+    digest = hashlib.sha256()
+    digest.update(json.dumps([article['url'], article['title']], ensure_ascii=False).encode())
+    digest.update(source.read_bytes())
+    return digest.hexdigest()
+
+
+def owns_book(detail, bookmark):
+    return bool(detail and f'Voxloom Linkding bookmark {bookmark}.' in (detail.get('description') or '') and any(f.get('format') == 'epub' for f in detail.get('files', [])))
+
+
+def epub_body(path):
+    with zipfile.ZipFile(path) as package:
+        tree = ET.fromstring(package.read('EPUB/content.xhtml'))
+        body = tree.find('{http://www.w3.org/1999/xhtml}body')
+        return ' '.join(' '.join(body.itertext()).split())
+
+
 def main():
     directory = Path(os.environ["VOXLOOM_LINKDING_EXPORT"])
+    with (directory / 'import.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            reconcile(directory)
+            atomic_json(directory / 'import-health.json', {'state':'ok','at':time.time()})
+        except Exception as error:
+            atomic_json(directory / 'import-health.json', {'state':'failed','at':time.time(),'reason':str(error)[:240]})
+            raise
+
+
+def reconcile(directory):
     manifest_path = directory / "manifest.json"
     if not manifest_path.exists():
         return
     articles = json.loads(manifest_path.read_text())
     imports_path = directory / "bookorbit-imports.json"
     imported = {entry["id"]: entry for entry in json.loads(imports_path.read_text())} if imports_path.exists() else {}
-    pending = [entry for entry in articles if entry["id"] not in imported]
-    if not pending:
-        return
+    bookmarks_path = directory / 'bookmarks.json'
+    bookmarks = {entry['id']: entry for entry in json.loads(bookmarks_path.read_text())} if bookmarks_path.exists() else {entry['id']: entry for entry in articles}
+    status_path = directory / 'import-status.json'
+    statuses = json.loads(status_path.read_text()) if status_path.exists() else {}
+    replacements = directory / 'replacements'
+    replacements.mkdir(exist_ok=True)
     token = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "bookorbit-key").read_text().strip()
     orbit = BookOrbit(os.environ["BOOKORBIT_URL"], token, int(os.environ["BOOKORBIT_LIBRARY_ID"]))
     catalogue = list(orbit.catalogue())
+    # Discover target deletions using the authoritative catalogue every pass.
+    catalogue_ids = {int(book['id']) for book in catalogue}
     epubs = directory / "epubs"
     epubs.mkdir(exist_ok=True)
     failed = 0
-    for article in pending:
+    for identifier, previous in imported.items():
+        if identifier not in bookmarks:
+            statuses[str(identifier)] = {'state': 'removed', 'book_id': previous['book_id'], 'updated_at': time.time()}
+    for article in articles:
         identifier = int(article["id"])
-        filename = f"Linkding-{identifier}.epub"
+        key = str(identifier)
+        request_path = directory / 'import-requests' / f'{identifier}.json'
+        request = json.loads(request_path.read_text()) if request_path.exists() else {}
+        if identifier not in bookmarks:
+            continue
         if article["file"] != f"{identifier}.html":
             continue
+        previous = imported.get(identifier)
+        if article['url'] != bookmarks[identifier]['url'] or article['title'] != bookmarks[identifier]['title']:
+            statuses[key] = {'state': 'awaiting_render', 'book_id': previous['book_id'] if previous else None, 'updated_at': time.time()}
+            continue
+        prior_status = statuses.get(key, {})
+        if prior_status.get('state') == 'failed' and prior_status.get('url') == article['url'] and prior_status.get('request_nonce') == request.get('nonce') and time.time() < prior_status.get('next_retry', 0):
+            continue
         try:
+            revision = revision_for(article, directory / article['file'])
+            article = {**article, 'revision': revision}
+            filename = f'Linkding-{identifier}-{revision[:16]}.epub'
             path = epubs / filename
+            existing = orbit.detail(previous['book_id']) if previous and previous['book_id'] in catalogue_ids else None
+            if existing and not owns_book(existing, identifier):
+                raise RuntimeError('Recorded BookOrbit item no longer has verified Linkding provenance')
+            if existing and previous.get('revision') is None and previous['url'] == article['url'] and previous['title'] == article['title'] and not article.get('request_nonce'):
+                legacy = epubs / f'Linkding-{identifier}.epub'
+                write_epub(article, directory / article['file'], path)
+                if not legacy.exists():
+                    source_file = next(f for f in existing['files'] if f.get('format') == 'epub')
+                    download = Request(orbit.base + f'/api/v1/books/files/{source_file["id"]}/download', headers={'Authorization': 'Bearer ' + orbit.token})
+                    partial = legacy.with_suffix('.partial')
+                    with urlopen(download, timeout=900) as response, partial.open('wb') as destination:
+                        import shutil
+                        shutil.copyfileobj(response, destination)
+                    partial.replace(legacy)
+                if epub_body(legacy) == epub_body(path):
+                    previous['revision'] = revision
+                    atomic_json(imports_path, list(imported.values()))
+            if existing and previous.get('revision') == revision:
+                statuses[key] = {'state': 'imported', 'book_id': previous['book_id'], 'revision': revision, 'updated_at': time.time(), 'request_nonce': request.get('nonce')}
+                continue
+            # Keep the last successful mapping until maintenance publishes and
+            # verifies the replacement. The server owns job and Notebook cleanup.
             write_epub(article, directory / article["file"], path)
+            if previous:
+                replacement_path = replacements / f'{identifier}.json'
+                replacement = json.loads(replacement_path.read_text()) if replacement_path.exists() else {}
+                if replacement.get('state') in ('queued', 'running', 'published'):
+                    statuses[key] = {'state': 'replacing', 'book_id': previous['book_id'], 'revision': revision, 'updated_at': time.time()}
+                    continue
+                if replacement.get('state') == 'failed':
+                    if request.get('nonce') != replacement.get('request_nonce') or time.time() >= replacement.get('next_retry', 0):
+                        replacement['state'] = 'queued'
+                        replacement['request_nonce'] = request.get('nonce')
+                        atomic_json(replacement_path, replacement)
+                else:
+                    atomic_json(replacement_path, {'id': identifier, 'state': 'queued', 'revision': revision, 'previous': previous, 'article': article, 'file': filename, 'request_nonce': request.get('nonce')})
+                statuses[key] = {'state': 'replacing', 'book_id': previous['book_id'], 'revision': revision, 'updated_at': time.time()}
+                continue
             book_id = orbit.recover(catalogue, article, filename)
             if book_id is None:
                 book_id = orbit.upload(path)
+            detail = orbit.detail(book_id)
+            if not owns_book(detail, identifier):
+                raise RuntimeError('BookOrbit has not yet verified EPUB provenance; retrying import')
             imported[identifier] = {"id": identifier, "book_id": book_id, "library_id": orbit.library,
-                                    "title": article["title"], "url": article["url"]}
+                                    "title": article["title"], "url": article["url"], 'revision': revision}
             atomic_json(imports_path, list(imported.values()))
+            statuses[key] = {'state': 'imported', 'book_id': book_id, 'revision': revision, 'updated_at': time.time(), 'request_nonce': request.get('nonce')}
             print(f"Linkding bookmark {identifier} imported into BookOrbit as {book_id}", flush=True)
         except (OSError, ValueError, KeyError, IndexError, RuntimeError) as error:
             failed += 1
+            attempts = int(prior_status.get('attempts', 0)) + 1
+            statuses[key] = {'state': 'failed', 'reason': str(error)[:240], 'book_id': previous['book_id'] if previous else None, 'updated_at': time.time(), 'url': article['url'], 'attempts': attempts, 'request_nonce':request.get('nonce'), 'next_retry':time.time()+min(21600,300*3**min(attempts-1,4))}
             print(f"Linkding bookmark {identifier} import will retry: {error}", flush=True)
+        finally:
+            atomic_json(status_path, statuses)
+    atomic_json(status_path, statuses)
     if failed:
         raise SystemExit(1)
 

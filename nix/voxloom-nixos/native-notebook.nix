@@ -36,6 +36,8 @@ let
   browserPython = pkgs.python3.withPackages (ps: [ ps.selenium ]);
   resetCommand = pkgs.writeShellScript "voxloom-reset-library" ''
     export VOXLOOM_LINKER=${../../tools/bookorbit-link-audiobooks.py}
+    export VOXLOOM_IMPORTER=${../../tools/import-linkding-epubs.py}
+    export CURL=${lib.getExe pkgs.curl}
     exec ${pkgs.python3}/bin/python3 ${../../tools/reset-library.py} "$@"
   '';
   resetAuth = "/var/lib/${config.services.voxloom.stateDirectoryName}/reset-auth";
