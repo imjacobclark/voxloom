@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import shutil
+import sys
 import tempfile
 import time
 import wave
@@ -128,4 +129,23 @@ if shutil.which('ffmpeg') and shutil.which('ffprobe'):
         target = directory / 'narration.m4b'
         report = mastering.master('ffmpeg', 'ffprobe', voice, target, audiobook=True)
         assert not report['music'] and report['target_lufs'] == -20
+        # The real audiobook entry point retains navigation and safely resumes
+        # after a successful mastering stage without adding music again.
+        output = directory / 'book-output'
+        output.mkdir()
+        metadata = directory / 'chapter-metadata.txt'
+        metadata.write_text(';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=6000\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=6000\nEND=12000\ntitle=Two\n')
+        book = output / 'book.m4b'
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', str(voice), '-i', str(metadata),
+                        '-map', '0:a', '-map_chapters', '1', '-c:a', 'aac', str(book)], check=True)
+        manifest = directory / 'manifest.json'
+        manifest.write_text(json.dumps({'chapters': [{'id': 'one'}, {'id': 'two'}]}))
+        command = [sys.executable, str(ROOT / 'tools/audiobook-production.py'), '--ffmpeg', 'ffmpeg',
+                   '--ffprobe', 'ffprobe', '--output', str(output), '--manifest', str(manifest), '--cue', str(cue)]
+        subprocess.run(command, check=True)
+        mastered = book.read_bytes()
+        subprocess.run(command, check=True)
+        assert book.read_bytes() == mastered
+        chapters = json.loads(subprocess.check_output(['ffprobe', '-v', 'error', '-show_chapters', '-of', 'json', str(book)]))['chapters']
+        assert len(chapters) == 2 and abs(float(chapters[1]['start_time']) - 6) < 0.05
     print('Verified two-pass mastering, optional cues, and unchanged spoken duration.')
