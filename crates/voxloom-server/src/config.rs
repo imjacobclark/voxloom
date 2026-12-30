@@ -93,6 +93,10 @@ pub struct AuthConfig {
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
+    pub reset_command: Option<PathBuf>,
+    pub reset_scratch_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub reset_output_dirs: Vec<PathBuf>,
     /// Defaults to `<data_dir>/work`.
     pub work_dir: Option<PathBuf>,
     #[serde(default = "default_max_ebook")]

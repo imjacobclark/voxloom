@@ -6,6 +6,7 @@ GET /api/items/{itemId}?expanded=1 and /api/items/{itemId}/file/{ino}/download.
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -142,6 +143,13 @@ def sync_one(books, abs_api, source, item, catalogue):
                 existing[identity] = edition
                 catalogue.append({"id": edition, "files": [{"format": ext}]})
             editions.append(edition)
+            if os.environ.get('VOXLOOM_STATE_DIR'):
+                manifest = Path(os.environ['VOXLOOM_STATE_DIR']) / 'bookorbit-editions.json'
+                records = json.loads(manifest.read_text()) if manifest.exists() else {}
+                records[str(book_id)] = sorted(set(records.get(str(book_id), []) + [edition]))
+                partial = manifest.with_suffix('.partial')
+                partial.write_text(json.dumps(records))
+                partial.replace(manifest)
             path.unlink()
     ids = list(dict.fromkeys([book_id, *editions]))
     if len(ids) > 1:
@@ -203,4 +211,12 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if os.environ.get('VOXLOOM_STATE_DIR'):
+        state = Path(os.environ['VOXLOOM_STATE_DIR'])
+        with (state / 'bookorbit-editions.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reset = state / 'reset-status.json'
+            if not reset.exists() or json.loads(reset.read_text()).get('state') not in ('running', 'failed'):
+                main()
+    else:
+        main()

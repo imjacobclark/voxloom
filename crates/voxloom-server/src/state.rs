@@ -36,6 +36,7 @@ pub struct ProviderInfo {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub reset: Arc<crate::reset::ResetControl>,
     pub linkding_bookmarks: Option<Arc<voxloom_adapters::linkding::BookmarkClient>>,
     pub linkding_public: Option<(PathBuf, url::Url)>,
     pub bookorbit_public: Option<(String, url::Url)>,

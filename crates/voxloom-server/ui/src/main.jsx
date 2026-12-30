@@ -50,7 +50,7 @@ function Status({ state }) {
 }
 
 function App() {
-  const [data, setData] = useState({ books: [], jobs: [], media: [], providers: [] })
+  const [data, setData] = useState({ books: [], jobs: [], media: [], providers: [], reset: null })
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('')
   const [kind, setKind] = useState('')
@@ -63,6 +63,20 @@ function App() {
   const [bookmarkResult, setBookmarkResult] = useState(null)
   const [bookmarkError, setBookmarkError] = useState('')
   const [savingBookmark, setSavingBookmark] = useState(false)
+  const [confirmReset, setConfirmReset] = useState(false)
+  const [resetConfirmation, setResetConfirmation] = useState('')
+  const resetting = ['running', 'failed'].includes(data.reset?.state)
+  async function resetLibrary(event) {
+    event.preventDefault()
+    setBusy(true)
+    try {
+      await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation }) })
+      setConfirmReset(false)
+      setResetConfirmation('')
+      await load()
+    } catch (e) { setError(e.message) }
+    finally { setBusy(false) }
+  }
   async function saveBookmark(event) {
     event.preventDefault()
     setBookmarkError('')
@@ -84,10 +98,10 @@ function App() {
   }
   const load = useCallback(async () => {
     try {
-      const [books, jobs, media, providers] = await Promise.all([
-        allPages('/books'), allPages('/jobs'), api('/media'), api('/providers?check=true')
+      const [books, jobs, media, providers, reset] = await Promise.all([
+        allPages('/books'), allPages('/jobs'), api('/media'), api('/providers?check=true'), api('/library/reset')
       ])
-      setData({ books, jobs, media, providers })
+      setData({ books, jobs, media, providers, reset })
       setUpdated(new Date())
       setError('')
     } catch (e) { setError(e.message) }
@@ -126,7 +140,8 @@ function App() {
         <div className="flex flex-wrap items-center gap-2">
           {needsAuth && <><Input aria-label="API token" type="password" placeholder="API token" value={token} onChange={e => setToken(e.target.value)} className="w-44" /><Button variant="outline" onClick={() => {sessionStorage.setItem('voxloom-token', token); setToken(''); load()}}>Use token</Button></>}
           <Button variant="outline" onClick={load}><RefreshCw className="size-4" />Refresh</Button>
-          <Button disabled={busy} onClick={() => mutate('/books/sync')}>Sync library</Button>
+          <Button disabled={busy || resetting} onClick={() => mutate('/books/sync')}>Sync library</Button>
+          {data.reset?.enabled && <Button variant="outline" disabled={busy || data.reset.state === 'running'} onClick={() => setConfirmReset(true)}>{data.reset.state === 'failed' ? 'Retry library reset' : 'Reset and regenerate'}</Button>}
         </div>
       </div>
     </header>
@@ -141,13 +156,18 @@ function App() {
           <form onSubmit={saveBookmark} className="flex flex-col gap-3 lg:flex-row lg:items-end">
             <label className="flex-1 space-y-1.5 text-sm font-medium">URL<Input className="mt-1.5" type="url" required placeholder="https://…" value={bookmarkUrl} onChange={event => setBookmarkUrl(event.target.value)} /></label>
             <label className="w-full space-y-1.5 text-sm font-medium lg:max-w-72">Tags<Input className="mt-1.5" placeholder="research, reading" value={bookmarkTags} onChange={event => setBookmarkTags(event.target.value)} /></label>
-            <Button disabled={savingBookmark || !bookmarkUrl.trim()} type="submit">{savingBookmark ? 'Saving…' : 'Add bookmark'}</Button>
+            <Button disabled={resetting || savingBookmark || !bookmarkUrl.trim()} type="submit">{savingBookmark ? 'Saving…' : 'Add bookmark'}</Button>
           </form>
           {bookmarkError && <p className="mt-3 text-sm text-destructive" role="alert">{bookmarkError}</p>}
           {bookmarkResult && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm" role="status"><CircleCheck className="size-4 text-emerald-600" />Saved {bookmarkResult.title || 'bookmark'} to Linkding.<Link href={bookmarkResult.linkding_url}>Open bookmark</Link></div>}
         </CardContent>
       </Card>}
       {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 p-4 text-sm text-red-800">{error}</div>}
+      {data.reset?.message && <div role="status" className="rounded-lg border bg-card p-4 text-sm">{data.reset.message}</div>}
+      {confirmReset && <Card className="border-destructive/50"><CardHeader><CardTitle>Reset and regenerate library</CardTitle></CardHeader><CardContent>
+        <p className="mb-4 text-sm text-muted-foreground">Stop generation, remove Voxloom-generated audio, Notebook sources and research notes, and queue the entire library again. Original ebooks, bookmarks and manual Notebook content are preserved.</p>
+        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type RESET to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== 'RESET'}>Reset library</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
+      </CardContent></Card>}
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
         {stats.map(({label, value, icon: Icon}) => <Card key={label} className="gap-2 py-4"><CardHeader className="flex flex-row items-center justify-between px-5"><CardTitle className="text-sm font-medium text-muted-foreground">{label}</CardTitle><Icon className="size-4 text-muted-foreground" /></CardHeader><CardContent className="px-5"><p className="text-3xl font-semibold tabular-nums">{value}</p></CardContent></Card>)}
       </div>
@@ -178,7 +198,7 @@ function App() {
                   <TableCell className="min-w-52 max-w-80 whitespace-normal pl-5 py-4"><div className="font-medium leading-snug">{book?.title || job.book_id}</div><div className="mt-1 text-xs text-muted-foreground">{book?.linkding_url ? 'Linkding · ' + book.authors?.join(', ') : book?.authors?.join(', ')}</div></TableCell>
                   <TableCell className="min-w-48 whitespace-normal py-4"><div className="flex flex-wrap items-center gap-2"><span className="text-sm capitalize">{job.kind === "audiobook" && book?.linkding_url ? "read-aloud" : job.kind.replaceAll('_',' ')}</span><Status state={job.state} /></div><p className="mt-1 text-xs text-muted-foreground">Attempt {job.attempt}/{job.max_attempts}{job.generation_device ? ` · ${job.generation_device}` : ''}</p>{job.generation_progress && <p className="mt-1 text-xs">{job.generation_progress}</p>}{job.failure && <p className="mt-1 max-w-72 text-xs text-destructive">{job.failure.message}</p>}{job.not_before && job.state === 'queued' && <p className="mt-1 text-xs text-muted-foreground">Retry after {new Date(job.not_before).toLocaleString()}</p>}</TableCell>
                   <TableCell className="min-w-72 max-w-xl whitespace-normal py-4"><div className="flex flex-wrap gap-1.5"><Link href={book?.bookorbit_url}>BookOrbit</Link><Link href={book?.linkding_url}>Linkding</Link><Link href={book?.content_url}>Original article</Link><Link href={book?.notebook_source_url}>Source</Link><Link href={book?.notebook_url || job.notebook_url}>Notebook</Link>{podcastLinks.map((url, i) => <Link key={url} href={url}>{podcastLinks.length > 1 ? `Notebook podcast ${i + 1}` : 'Notebook podcast'}</Link>)}{published.map(item => <Link key={item.id} href={item.url}>{item.target === 'audiobookshelf' ? 'Audiobookshelf' : item.target} · {item.kind.replaceAll('_',' ')}</Link>)}</div>{!book?.notebook_url && <p className="mt-1 text-xs text-muted-foreground">Awaiting source import</p>}</TableCell>
-                  <TableCell className="py-4 pr-5"><div className="flex flex-wrap gap-1.5">{job.state === 'failed' && <><Button size="sm" variant="outline" disabled={busy} onClick={() => mutate(`/jobs/${job.id}/retry`)}>Retry</Button><Button size="sm" variant="ghost" disabled={busy} onClick={() => mutate(`/jobs/${job.id}/retry?force=true`)}>Force retry</Button></>}{!['completed','cancelled'].includes(job.state) && <Button size="sm" variant="ghost" disabled={busy || job.cancel_requested} onClick={() => mutate(`/jobs/${job.id}/cancel`)}>{job.cancel_requested ? 'Cancelling' : 'Cancel'}</Button>}{['completed','failed','cancelled'].includes(job.state) && <Button size="sm" variant="outline" disabled={busy} onClick={() => mutate(`/jobs/${job.id}/regenerate`)}>Regenerate</Button>}</div></TableCell>
+                  <TableCell className="py-4 pr-5"><div className="flex flex-wrap gap-1.5">{job.state === 'failed' && <><Button size="sm" variant="outline" disabled={busy || resetting} onClick={() => mutate(`/jobs/${job.id}/retry`)}>Retry</Button><Button size="sm" variant="ghost" disabled={busy || resetting} onClick={() => mutate(`/jobs/${job.id}/retry?force=true`)}>Force retry</Button></>}{!['completed','cancelled'].includes(job.state) && <Button size="sm" variant="ghost" disabled={busy || resetting || job.cancel_requested} onClick={() => mutate(`/jobs/${job.id}/cancel`)}>{job.cancel_requested ? 'Cancelling' : 'Cancel'}</Button>}{['completed','failed','cancelled'].includes(job.state) && <Button size="sm" variant="outline" disabled={busy || resetting} onClick={() => mutate(`/jobs/${job.id}/regenerate`)}>Regenerate</Button>}</div></TableCell>
                 </TableRow>
               })}
               {!jobs.length && <TableRow><TableCell colSpan={4} className="py-12 text-center text-muted-foreground">No matching jobs</TableCell></TableRow>}

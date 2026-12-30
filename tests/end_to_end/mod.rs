@@ -97,6 +97,70 @@ async fn app(data: &Path, abs: &str, gen_extra: &str) -> App {
         .unwrap()
 }
 
+#[tokio::test]
+async fn library_reset_requires_explicit_confirmation_and_resumes_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let abs = mock_abs().await;
+    let dir = tempfile::tempdir().unwrap();
+    let command = dir.path().join("reset.sh");
+    let counter = dir.path().join("reset-count");
+    let secret = dir.path().join("token");
+    std::fs::write(&secret, "test-token").unwrap();
+    std::fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\necho reset >> '{}'\n",
+            counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/api/v1/libraries/1/books"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"items":[],"total":0})))
+        .mount(&abs)
+        .await;
+    std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
+    let toml = config_toml(dir.path(), &abs.uri(), "")
+        .replace("[worker]", &format!("reset_command = \"{}\"\n[worker]", command.display()))
+        .replace(&format!("kind = \"folder\"\nname = \"fixtures\"\npath = \"{}\"", fixtures()),
+            &format!("kind = \"bookorbit\"\nbase_url = \"{}\"\napi_key = {{ file = \"{}\" }}\nlibrary_ids = [1]", abs.uri(), secret.display()))
+        + &format!("\n[providers.notebook]\nkind = \"open_notebook\"\nbase_url = \"{}\"\n[notebook_library]\nprovider = \"notebook\"\npublic_base_url = \"{}\"\n", abs.uri(), abs.uri());
+    let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
+    let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
+    let (_, status) = call(&router, "GET", "/api/v1/library/reset", None).await;
+    assert_eq!(status["state"], "idle");
+    assert!(!counter.exists());
+    let (code, _) = call(
+        &router,
+        "POST",
+        "/api/v1/library/reset",
+        Some(json!({"confirmation":"wrong"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let (code, _) = call(
+        &router,
+        "POST",
+        "/api/v1/library/reset",
+        Some(json!({"confirmation":"RESET"})),
+    )
+    .await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    for _ in 0..100 {
+        let (_, status) = call(&router, "GET", "/api/v1/library/reset", None).await;
+        if status["state"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, status) = call(&router, "GET", "/api/v1/library/reset", None).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "reset\n");
+    app.state.reset.resume(app.state.clone()).await;
+    assert_eq!(std::fs::read_to_string(&counter).unwrap(), "reset\n");
+}
+
 async fn call(
     router: &axum::Router,
     method: &str,

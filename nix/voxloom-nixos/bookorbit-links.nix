@@ -33,6 +33,7 @@ in
         ABS_URL = cfg.settings.audiobookshelf.base_url;
         ABS_LIBRARY_ID = cfg.settings.audiobookshelf.audiobook_library_id;
         CURL = "${pkgs.curl}/bin/curl";
+        VOXLOOM_STATE_DIR = "/var/lib/${cfg.stateDirectoryName}";
       };
       serviceConfig = {
         Type = "oneshot";

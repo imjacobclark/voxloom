@@ -12,6 +12,7 @@ use voxloom_core::domain::configuration::ProcessingWindow;
 use voxloom_core::ports::{Clock, JobRepository};
 
 pub struct Worker {
+    pub reset: Arc<crate::reset::ResetControl>,
     pub jobs: Arc<dyn JobRepository>,
     pub engine: Engine,
     pub service: JobService,
@@ -25,25 +26,41 @@ pub struct Worker {
 
 impl Worker {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
-        match self.service.recover_interrupted().await {
-            Ok(0) => {}
-            Ok(n) => info!(
-                recovered = n,
-                "requeued jobs interrupted by the previous shutdown"
-            ),
-            Err(e) => warn!(error = %e, "restart recovery failed"),
+        if !self.reset.paused() {
+            match self.service.recover_interrupted().await {
+                Ok(0) => {}
+                Ok(n) => info!(
+                    recovered = n,
+                    "requeued jobs interrupted by the previous shutdown"
+                ),
+                Err(e) => warn!(error = %e, "restart recovery failed"),
+            }
         }
         let permits = Arc::new(Semaphore::new(self.concurrency.max(1)));
         let mut running = JoinSet::new();
+        let mut reset = self.reset.subscribe();
         while !*shutdown.borrow() {
+            if self.reset.paused() {
+                running.abort_all();
+                while running.join_next().await.is_some() {}
+                tokio::select! { _ = reset.changed() => {}, _ = shutdown.changed() => {} }
+                continue;
+            }
             let now = self.clock.now();
             if self.window.contains_hour(now.hour() as u8) {
                 while let Ok(permit) = permits.clone().try_acquire_owned() {
+                    let Ok(guard) = self.reset.gate.clone().try_read_owned() else {
+                        break;
+                    };
+                    if self.reset.paused() {
+                        break;
+                    }
                     match self.jobs.claim_next(now).await {
                         Ok(Some(job)) => {
                             let engine = self.engine.clone();
                             running.spawn(async move {
                                 engine.run(job).await;
+                                drop(guard);
                                 drop(permit);
                             });
                         }
@@ -59,6 +76,7 @@ impl Worker {
             tokio::select! {
                 () = tokio::time::sleep(self.poll) => {}
                 () = self.wake.notified() => {}
+                _ = reset.changed() => {}
                 _ = shutdown.changed() => {}
             }
         }

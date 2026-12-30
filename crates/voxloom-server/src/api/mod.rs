@@ -23,6 +23,7 @@ pub mod jobs;
 pub mod linkding;
 pub mod media;
 pub mod profiles;
+pub mod reset;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -34,6 +35,7 @@ pub mod profiles;
         jobs::list_jobs, jobs::get_job, jobs::cancel_job, jobs::retry_job, jobs::regenerate_job,
         profiles::list_profiles, profiles::get_profile, profiles::put_profile,
         media::list_media, linkding::add_bookmark,
+        reset::status, reset::start,
     ),
     components(schemas(
         crate::error::ErrorBody, crate::error::ErrorDetail,
@@ -43,6 +45,7 @@ pub mod profiles;
         jobs::JobDto, jobs::FailureDto,
         profiles::ProfileDto, profiles::SpeakerDto,
         media::MediaDto, linkding::BookmarkRequest, linkding::BookmarkResponse,
+        crate::reset::ResetStatus, reset::ResetRequest,
     )),
     modifiers(&SecurityAddon),
 )]
@@ -82,6 +85,25 @@ async fn require_auth(
         if !ok {
             return Err(ApiError::unauthorized());
         }
+    }
+    if req.method() != Method::GET && !req.uri().path().ends_with("/library/reset") {
+        let guard = state.reset.gate.try_read().map_err(|_| {
+            ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "reset_in_progress",
+                "Library reset is in progress",
+            )
+        })?;
+        if state.reset.paused() {
+            return Err(ApiError::new(
+                axum::http::StatusCode::CONFLICT,
+                "reset_in_progress",
+                "Library reset is in progress",
+            ));
+        }
+        let response = next.run(req).await;
+        drop(guard);
+        return Ok(response);
     }
     Ok(next.run(req).await)
 }
@@ -132,6 +154,7 @@ pub fn router(state: AppState, cfg: &crate::config::ServerConfig) -> Router {
         .route("/providers", get(health::providers))
         .route("/linkding/bookmarks", post(linkding::add_bookmark))
         .route("/media", get(media::list_media))
+        .route("/library/reset", get(reset::status).post(reset::start))
         .route("/metrics", get(health::metrics))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 

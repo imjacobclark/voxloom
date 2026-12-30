@@ -5,6 +5,7 @@ pub mod composition;
 pub mod config;
 pub mod error;
 pub mod metrics;
+pub mod reset;
 pub mod state;
 pub mod telemetry;
 pub mod ui;
@@ -27,25 +28,39 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let (stop_tx, stop_rx) = watch::channel(false);
     let worker_stop = stop_rx.clone();
     let worker = tokio::spawn(app.worker.run(worker_stop));
+    app.state.reset.resume(app.state.clone()).await;
 
     let sync_every = app.config.worker.sync_interval_secs;
     if sync_every > 0 {
         let state = app.state.clone();
         let mut stop = stop_rx.clone();
         tokio::spawn(async move {
+            let mut reset = state.reset.subscribe();
             loop {
-                match state.sync_and_enqueue().await {
-                    Ok((r, n)) if !r.new_books.is_empty() => info!(
+                if state.reset.paused() {
+                    tokio::select! { _ = reset.changed() => {}, _ = stop.changed() => break }
+                    continue;
+                }
+                let guard = state.reset.gate.read().await;
+                if state.reset.paused() {
+                    drop(guard);
+                    continue;
+                }
+                let result = tokio::select! { result = state.sync_and_enqueue() => Some(result), _ = reset.changed() => None, _ = stop.changed() => break };
+                drop(guard);
+                match result {
+                    Some(Ok((r, n))) if !r.new_books.is_empty() => info!(
                         new = r.new_books.len(),
                         jobs = n,
                         "library sync found new books"
                     ),
-                    Ok(_) => {}
-                    Err(e) => error!(error = %e, "library sync failed"),
+                    Some(Err(e)) => error!(error = %e, "library sync failed"),
+                    _ => {}
                 }
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(sync_every)) => {}
                     _ = stop.changed() => break,
+                    _ = reset.changed() => {},
                 }
             }
         });
@@ -53,17 +68,31 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(library) = app.state.notebook_library.clone() {
         let mut stop = stop_rx.clone();
+        let control = app.state.reset.clone();
         tokio::spawn(async move {
+            let mut reset = control.subscribe();
             loop {
+                if control.paused() {
+                    tokio::select! { _ = reset.changed() => {}, _ = stop.changed() => break }
+                    continue;
+                }
+                let guard = control.gate.read().await;
+                if control.paused() {
+                    drop(guard);
+                    continue;
+                }
                 tokio::select! {
                     result = library.sync_all() => {
                         if let Err(e) = result { error!(error = %e.message, "notebook library sync failed"); }
                     }
                     _ = stop.changed() => break,
+                    _ = reset.changed() => {},
                 }
+                drop(guard);
                 tokio::select! {
                     () = tokio::time::sleep(Duration::from_secs(sync_every.max(300))) => {}
                     _ = stop.changed() => break,
+                    _ = reset.changed() => {},
                 }
             }
         });

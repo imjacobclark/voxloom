@@ -54,6 +54,24 @@ pub struct Outcome {
     pub tail: String,
 }
 
+#[cfg(unix)]
+struct ProcessGroup(Option<u32>);
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            // Shell wrappers start converter children. Kill the dedicated
+            // group when a job is aborted before removing its work directory.
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 fn substitute(template: &str, vars: &[(&str, &str)]) -> String {
     let mut s = template.to_owned();
     for (k, v) in vars {
@@ -119,9 +137,13 @@ pub async fn run(
         }
     }
     cmd.envs(&spec.env);
+    #[cfg(unix)]
+    cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| {
         StageError::permanent(format!("cannot start `{}`: {e}", spec.program.display()))
     })?;
+    #[cfg(unix)]
+    let mut group = ProcessGroup(child.id());
     let out = child
         .stdout
         .take()
@@ -143,6 +165,10 @@ pub async fn run(
                 )));
             }
         };
+    #[cfg(unix)]
+    {
+        group.0 = None;
+    }
     let mut tail = Vec::new();
     for h in [out, err].into_iter().flatten() {
         if let Ok(b) = h.await {

@@ -421,7 +421,11 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
         },
         None => None,
     };
+    let reset = crate::reset::ResetControl::new(&config)
+        .await
+        .map_err(BuildError)?;
     let state = AppState {
+        reset: reset.clone(),
         linkding_bookmarks,
         bookorbit_public,
         linkding_public: config
@@ -465,6 +469,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
     let window = ProcessingWindow::new(w.window_start_hour, w.window_end_hour)
         .map_err(|e| BuildError::from(("worker window", e)))?;
     let worker = Worker {
+        reset,
         jobs: s,
         engine,
         service,

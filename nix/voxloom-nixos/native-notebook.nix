@@ -27,12 +27,18 @@ let
     python3 ${../../tools/podcast-creator-production.py} creator "$out"
     cp ${../../tools/voxloom-notebook-production.py} "$out/open_notebook/voxloom_production.py"
     cp ${../../tools/voxloom-notebook-dialogue.py} "$out/open_notebook/voxloom_dialogue.py"
+    cp ${../../tools/voxloom-notebook-reset.py} "$out/open_notebook/voxloom_reset.py"
     python3 -m compileall -q "$out"
   '';
   chapterExtractor = pkgs.writeShellScript "voxloom-extract-chapters" ''
     exec ${pkgs.python3}/bin/python3 ${../../tools/extract-epub-chapters.py} "$@"
   '';
   browserPython = pkgs.python3.withPackages (ps: [ ps.selenium ]);
+  resetCommand = pkgs.writeShellScript "voxloom-reset-library" ''
+    export VOXLOOM_LINKER=${../../tools/bookorbit-link-audiobooks.py}
+    exec ${pkgs.python3}/bin/python3 ${../../tools/reset-library.py} "$@"
+  '';
+  resetAuth = "/var/lib/${config.services.voxloom.stateDirectoryName}/reset-auth";
   webResearch = pkgs.writeShellScript "voxloom-web-research" ''
     export VOXLOOM_FIREFOX=${lib.getExe pkgs.firefox}
     export VOXLOOM_GECKODRIVER=${lib.getExe pkgs.geckodriver}
@@ -58,6 +64,7 @@ let
     "commands/podcast_commands.py"
     "open_notebook/voxloom_production.py"
     "open_notebook/voxloom_dialogue.py"
+    "open_notebook/voxloom_reset.py"
   ];
 in {
   options.services.voxloom.nativeNotebook = {
@@ -68,13 +75,16 @@ in {
   };
   config = lib.mkIf cfg.enable {
     services.voxloom.settings.extraction.chapter_extractor = toString chapterExtractor;
+    services.voxloom.settings.storage.reset_command = toString resetCommand;
+    services.voxloom.settings.storage.reset_scratch_dir = lib.mkIf config.services.voxloom.ebook2audiobook.enable "${config.services.voxloom.ebook2audiobook.directory}/tmp";
     services.voxloom.settings.notebook_library = lib.mkIf cfg.webResearch {
       web_research_command = toString webResearch;
     };
-    systemd.tmpfiles.rules = lib.optional (cfg.originalCue != null) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
+    systemd.tmpfiles.rules = [ "d ${resetAuth} 0700 ${config.services.voxloom.user} ${config.services.voxloom.group} -" ] ++ lib.optional (cfg.originalCue != null) "d ${builtins.dirOf cfg.originalCue} 0755 root root -";
     virtualisation.oci-containers.containers.${cfg.containerName} = {
       volumes = (map (file: "${overlay}/${file}:/app/${file}:ro") files) ++ [
         "${overlay}/podcast_creator/nodes.py:/app/.venv/lib/python3.12/site-packages/podcast_creator/nodes.py:ro"
+        "${resetAuth}:/app/voxloom-reset-auth:ro"
       ] ++ lib.optional (cfg.originalCue != null) "${builtins.dirOf cfg.originalCue}:/app/voxloom-production-assets:ro";
       environment = { VOXLOOM_VERIFY_AUDIO = if config.services.voxloom.fishAudio.qualityCheck then "1" else "0"; } // lib.optionalAttrs (cfg.originalCue != null) { VOXLOOM_ORIGINAL_CUE = "/app/voxloom-production-assets/${builtins.baseNameOf cfg.originalCue}"; };
     };

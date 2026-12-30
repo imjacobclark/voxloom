@@ -83,6 +83,7 @@ edit('commands/podcast_commands.py', [
     ('from typing import Optional', 'from typing import Any, Dict, Optional'),
     ('    briefing_suffix: Optional[str] = None\n\n\nclass PodcastGenerationOutput', '    briefing_suffix: Optional[str] = None\n    production: Optional[Dict[str, Any]] = None\n\n\nclass PodcastGenerationOutput'),
     ('            content=input_data.content,\n            audio_file=None,', '            content=input_data.content,\n            production=input_data.production,\n            audio_file=None,'),
+    ('        output_dir.mkdir(parents=True, exist_ok=True)\n', '        output_dir.mkdir(parents=True, exist_ok=True)\n        if input_data.production:\n            episode.production = {**input_data.production, "output_directory": episode_dir_name}\n            await episode.save()\n'),
     ('        raw_audio_path = result.get("final_output_file_path") if result else None', '''        raw_audio_path = result.get("final_output_file_path") if result else None
         if input_data.production and raw_audio_path and not str(raw_audio_path).startswith("ERROR:"):
             from open_notebook.voxloom_production import finish_audio
@@ -101,3 +102,13 @@ edit('api/routers/podcasts.py', [
     ('            briefing=episode.briefing,\n            audio_file=', '            briefing=episode.briefing,\n            production=episode.production,\n            audio_file='),
     ('            episode_name=episode_name,\n            content=content,\n        )', '            episode_name=episode_name,\n            content=content,\n            notebook_id=episode.production.get("notebook_id") if episode.production else None,\n            production=episode.production,\n        )'),
 ])
+with (output / 'api/routers/podcasts.py').open('a') as target:
+    target.write('''
+
+from fastapi import Header
+
+@router.post("/voxloom/reset")
+async def reset_voxloom_production(request: dict, x_voxloom_reset_token: str = Header(default="")):
+    from open_notebook.voxloom_reset import reset
+    return await reset(request, x_voxloom_reset_token)
+''')
