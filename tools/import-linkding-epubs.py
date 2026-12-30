@@ -96,15 +96,19 @@ class BookOrbit:
     def recover(self, catalogue, article, filename, allow_legacy=True):
         marker = f'Voxloom Linkding bookmark {article["id"]}.'
         candidates = []
+        conflicts = []
         for book in catalogue:
             if not any(file.get('format') == 'epub' for file in book.get('files', [])):
                 continue
             detail = self.request(f"/api/v1/books/{book['id']}")
             description = detail.get('description') or ''
             revision = article.get('revision')
-            if marker in description and (not revision or f'Revision: {revision}.' in description or (allow_legacy and 'Revision:' not in description and description.rstrip().endswith(f'Original URL: {article["url"]}'))):
-                candidates.append(int(book["id"]))
-        if len(candidates) > 1:
+            if marker in description:
+                if not revision or f'Revision: {revision}.' in description or (allow_legacy and 'Revision:' not in description and description.rstrip().endswith(f'Original URL: {article["url"]}')):
+                    candidates.append(int(book["id"]))
+                else:
+                    conflicts.append(int(book['id']))
+        if len(candidates) > 1 or conflicts:
             raise RuntimeError("Multiple BookOrbit EPUBs match the same Linkding bookmark")
         return candidates[0] if candidates else None
 

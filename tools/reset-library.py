@@ -265,7 +265,8 @@ def reconcile_article(config):
                 raise RuntimeError('Import mapping changed before replacement')
             epub = directory / 'epubs' / request['file']
             with ZipFile(epub) as package:
-                assert package.testzip() is None
+                if package.testzip() is not None:
+                    raise RuntimeError('Staged replacement EPUB is corrupt')
                 ET.fromstring(package.read('EPUB/package.opf'))
                 ET.fromstring(package.read('EPUB/content.xhtml'))
                 if f'Revision: {revision}.' not in package.read('EPUB/package.opf').decode():
