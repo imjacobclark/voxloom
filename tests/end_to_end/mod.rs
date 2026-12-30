@@ -106,7 +106,12 @@ async fn linkding_import_status_exposes_failures_and_queues_explicit_retry() {
     std::fs::write(input.join("bookmarks.json"), serde_json::to_vec(&json!([{"id":2,"title":"Fixture","url":"https://example.org/article","tags":["reading"]}])).unwrap()).unwrap();
     std::fs::write(input.join("browser-failures.json"), serde_json::to_vec(&json!({"2":{"url":"https://example.org/article","reason":"No visible text","next_retry":100.0,"attempts":2}})).unwrap()).unwrap();
     std::env::set_var("VOXLOOM_E2E_ABS_TOKEN", "e2e-token");
-    let toml = config_toml(dir.path(), &abs.uri(), "") + &format!("\n[linkding]\ndirectory = \"{}\"\npublic_base_url = \"https://bookmarks.example.org\"\n",input.display());
+    let secret = dir.path().join("bookorbit-token");
+    std::fs::write(&secret, "test-token").unwrap();
+    let toml = config_toml(dir.path(), &abs.uri(), "")
+        .replace(&format!("kind = \"folder\"\nname = \"fixtures\"\npath = \"{}\"", fixtures()),
+            &format!("kind = \"bookorbit\"\nbase_url = \"{}\"\napi_key = {{ file = \"{}\" }}\nlibrary_ids = [1]", abs.uri(), secret.display()))
+        + &format!("\n[linkding]\ndirectory = \"{}\"\npublic_base_url = \"https://bookmarks.example.org\"\n", input.display());
     let app = build(Config::from_toml(&toml).unwrap()).await.unwrap();
     let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
     let (status, body) = call(&router, "GET", "/api/v1/linkding/imports", None).await;
