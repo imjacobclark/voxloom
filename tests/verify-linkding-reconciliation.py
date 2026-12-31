@@ -60,3 +60,32 @@ with tempfile.TemporaryDirectory() as temporary:
     request = json.loads((directory/'replacements/2.json').read_text())
     assert request['state']=='queued' and request['revision']==current['revision']
     print('Verified legacy adoption, changed-URL staging, missing EPUB repair, and retaining removed bookmarks.')
+
+with tempfile.TemporaryDirectory() as temporary:
+    directory = Path(temporary)
+    os.environ.update(VOXLOOM_LINKDING_EXPORT=temporary, CREDENTIALS_DIRECTORY=temporary)
+    (directory/'bookorbit-key').write_text('fixture')
+    bookmark = {'id':3,'title':'Delayed metadata','url':'https://example.org/delayed','file':'3.html'}
+    (directory/'3.html').write_text('<html><body><p>Content accepted for import.</p></body></html>')
+    (directory/'bookmarks.json').write_text(json.dumps([bookmark]))
+    (directory/'manifest.json').write_text(json.dumps([bookmark]))
+    uploads = []
+    detail = {'id':9,'files':[{'format':'epub'}], 'description':None}
+    class PendingOrbit:
+        library = 1
+        def __init__(self,*args): pass
+        def catalogue(self): return [detail] if uploads else []
+        def detail(self,id): return detail if id == 9 else None
+        def recover(self,*args): return None
+        def upload(self,path): uploads.append(path); return 9
+    importer.BookOrbit = PendingOrbit
+    importer.main()
+    status = json.loads((directory/'import-status.json').read_text())['3']
+    assert status['state'] == 'verifying' and status['pending_book_id'] == 9
+    importer.main()
+    assert len(uploads) == 1, 'A pending upload must never be duplicated'
+    detail['description'] = f'Voxloom Linkding bookmark 3. Original URL: {bookmark["url"]}. Revision: {status["revision"]}.'
+    importer.main()
+    assert json.loads((directory/'bookorbit-imports.json').read_text())[0]['book_id'] == 9
+    assert len(uploads) == 1
+    print('Verified delayed metadata is a pending import, and accepted EPUBs are not duplicated.')

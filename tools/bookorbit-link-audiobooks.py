@@ -200,9 +200,13 @@ def main():
     failed = False
     trace_module = None
     if os.environ.get('VOXLOOM_TRACE_HELPER'):
-        spec = importlib.util.spec_from_file_location('pipeline_trace', os.environ['VOXLOOM_TRACE_HELPER'])
-        trace_module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(trace_module)
+        try:
+            spec = importlib.util.spec_from_file_location('pipeline_trace', os.environ['VOXLOOM_TRACE_HELPER'])
+            trace_module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(trace_module)
+        except (OSError, ImportError, AttributeError) as error:
+            print(f'Pipeline trace unavailable: {error}', flush=True)
+            trace_module = None
     for book_id, library, item, job in candidates:
         if item is None:
             continue
@@ -221,7 +225,10 @@ def main():
             if trace:
                 trace.finish(result)
                 if trace.path:
-                    trace_marker.touch()
+                    try:
+                        trace_marker.touch()
+                    except OSError:
+                        pass
         except (OSError, RuntimeError, ValueError) as error:
             if trace:
                 trace.fail(error)

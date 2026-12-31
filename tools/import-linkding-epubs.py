@@ -108,6 +108,10 @@ class BookOrbit:
                     candidates.append(int(book["id"]))
                 else:
                     conflicts.append(int(book['id']))
+            elif any(file.get('format') == 'epub' and file.get('filename') == filename for file in detail.get('files', [])):
+                # Metadata can arrive after BookOrbit accepts the upload.
+                # Recover the exact filename, then verify provenance separately.
+                candidates.append(int(book['id']))
         if len(candidates) > 1 or conflicts:
             raise RuntimeError("Multiple BookOrbit EPUBs match the same Linkding bookmark")
         return candidates[0] if candidates else None
@@ -226,12 +230,22 @@ def reconcile(directory):
                     atomic_json(replacement_path, {'id': identifier, 'state': 'queued', 'revision': revision, 'previous': previous, 'article': article, 'file': filename, 'request_nonce': request.get('nonce')})
                 statuses[key] = {'state': 'replacing', 'book_id': previous['book_id'], 'revision': revision, 'updated_at': time.time()}
                 continue
-            book_id = orbit.recover(catalogue, article, filename)
+            pending = prior_status.get('pending_book_id') if prior_status.get('revision') == revision else None
+            book_id = pending or orbit.recover(catalogue, article, filename)
             if book_id is None:
                 book_id = orbit.upload(path)
+            since = prior_status.get('pending_since', time.time()) if pending else time.time()
+            pending_status = {'state':'verifying', 'pending_book_id':book_id, 'pending_since':since,
+                              'revision':revision, 'updated_at':time.time(), 'url':article['url'],
+                              'request_nonce':request.get('nonce')}
+            statuses[key] = pending_status
+            atomic_json(status_path, statuses)
             detail = orbit.detail(book_id)
             if not owns_book(detail, identifier):
-                raise RuntimeError('BookOrbit has not yet verified EPUB provenance; retrying import')
+                if time.time() - since < 900:
+                    print(f'Linkding bookmark {identifier} is waiting for BookOrbit metadata', flush=True)
+                    continue
+                raise RuntimeError('BookOrbit did not verify EPUB provenance within 15 minutes')
             imported[identifier] = {"id": identifier, "book_id": book_id, "library_id": orbit.library,
                                     "title": article["title"], "url": article["url"], 'revision': revision}
             atomic_json(imports_path, list(imported.values()))
@@ -240,7 +254,8 @@ def reconcile(directory):
         except (OSError, ValueError, KeyError, IndexError, RuntimeError) as error:
             failed += 1
             attempts = int(prior_status.get('attempts', 0)) + 1
-            statuses[key] = {'state': 'failed', 'reason': str(error)[:240], 'book_id': previous['book_id'] if previous else None, 'updated_at': time.time(), 'url': article['url'], 'attempts': attempts, 'request_nonce':request.get('nonce'), 'next_retry':time.time()+min(21600,300*3**min(attempts-1,4))}
+            pending_fields = {field: statuses[key][field] for field in ('pending_book_id', 'pending_since', 'revision') if key in statuses and field in statuses[key]}
+            statuses[key] = {**pending_fields, 'state': 'failed', 'reason': str(error)[:240], 'book_id': previous['book_id'] if previous else None, 'updated_at': time.time(), 'url': article['url'], 'attempts': attempts, 'request_nonce':request.get('nonce'), 'next_retry':time.time()+min(21600,300*3**min(attempts-1,4))}
             print(f"Linkding bookmark {identifier} import will retry: {error}", flush=True)
         finally:
             atomic_json(status_path, statuses)
