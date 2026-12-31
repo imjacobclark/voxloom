@@ -14,6 +14,10 @@ const needsAuth = root.dataset.authRequired === 'true'
 const linkdingEnabled = root.dataset.linkdingEnabled === 'true'
 const states = ['queued', 'discovered', 'extracting', 'generating', 'validating', 'publishing', 'failed', 'completed', 'cancelled']
 const running = ['extracting', 'generating', 'validating', 'publishing']
+function currentRun(data) {
+  if (!['running','failed'].includes(data.reset?.state)) return data
+  return {...data,jobs:[],media:[],imports:{...data.imports,entries:data.imports.entries.map(item=>({...item,jobs:[],media:[]}))}}
+}
 const turboRecommendations = [
   ['anthropic/claude-opus-5.6','Frontier reasoning and nuanced long-form writing'],
   ['google/gemini-4-carbon','Frontier reasoning across long, technical sources'],
@@ -216,6 +220,8 @@ function App() {
   const [turboModels, setTurboModels] = useState([])
   const [modelError, setModelError] = useState('')
   const [resetConfirmation, setResetConfirmation] = useState('')
+  const loadSequence = useRef(0)
+  const appliedSequence = useRef(0)
   const resetting = ['running', 'failed'].includes(data.reset?.state)
   const requiredConfirmation = resetMode==='turbo'?'RESET TURBO':resetMode==='hybrid'?'RESET HYBRID':'RESET'
   const retryReset = data.reset?.state === 'failed'
@@ -266,7 +272,11 @@ function App() {
     event.preventDefault()
     setBusy(true)
     try {
-      await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation, mode:resetMode }) })
+      const reset = await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation, mode:resetMode }) })
+      appliedSequence.current = ++loadSequence.current
+      setData(previous=>currentRun({...previous,reset}))
+      setInspect(null)
+      setError('')
       setConfirmReset(false)
       setResetConfirmation('')
       await load()
@@ -294,14 +304,18 @@ function App() {
     }
   }
   const load = useCallback(async () => {
+    const sequence = ++loadSequence.current
     try {
       const [books, jobs, media, providers, reset, imports, pastes] = await Promise.all([
         allPages('/books'), allPages('/jobs'), api('/media'), api('/providers?check=true'), api('/library/reset'), api('/linkding/imports'),api('/content/pastes')
       ])
-      setData({ books, jobs, media, providers, reset, imports, pastes })
+      if (sequence < appliedSequence.current) return
+      appliedSequence.current = sequence
+      setData(currentRun({ books, jobs, media, providers, reset, imports, pastes }))
+      if (['running','failed'].includes(reset.state)) setInspect(null)
       setUpdated(new Date())
       setError('')
-    } catch (e) { setError(e.message) }
+    } catch (e) { if(sequence>=appliedSequence.current) setError(e.message) }
   }, [])
   async function savePaste(event) {
     event.preventDefault(); setPasteError(''); setPasteMessage(''); setPasteBusy(true)
