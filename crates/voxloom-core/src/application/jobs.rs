@@ -156,6 +156,14 @@ impl JobService {
 
     /// Run once at startup: requeue jobs that were mid-flight when the process died.
     pub async fn recover_interrupted(&self) -> Result<u64, CoreError> {
+        self.requeue_interrupted(JobCommand::Recover).await
+    }
+
+    pub async fn pause_for_shutdown(&self) -> Result<u64, CoreError> {
+        self.requeue_interrupted(JobCommand::PauseForShutdown).await
+    }
+
+    async fn requeue_interrupted(&self, command: JobCommand) -> Result<u64, CoreError> {
         let active = self
             .jobs
             .list(&JobFilter {
@@ -166,7 +174,7 @@ impl JobService {
         let mut n = 0;
         for mut job in active {
             let now = Utc::now();
-            if job.apply(JobCommand::Recover, now).is_ok() {
+            if job.apply(command.clone(), now).is_ok() {
                 match self.jobs.save(&job).await {
                     Ok(saved) => {
                         n += 1;

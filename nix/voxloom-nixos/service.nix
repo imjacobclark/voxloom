@@ -16,6 +16,8 @@ in
     ExecStart = "${lib.getExe cfg.package} serve";
     Restart = "on-failure";
     RestartSec = "5s";
+    # Let the worker checkpoint and requeue before terminating converter children.
+    KillMode = "mixed";
     TimeoutStopSec = "${toString ((cfg.settings.worker.shutdown_grace_secs or 30) + 15)}s";
 
     User = cfg.user;

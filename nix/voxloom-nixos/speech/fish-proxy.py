@@ -85,6 +85,25 @@ def memory_error(result):
     ))
 
 
+def release_ollama():
+    """Evict idle LLMs while holding the shared inference lease."""
+    port = os.environ.get('OLLAMA_BACKEND_PORT')
+    if not port:
+        return True
+    try:
+        status, _, body = upstream(int(port), 'GET', '/api/ps')
+        if status != 200:
+            return status == 502 and available_gpu_memory() is not None
+        for model in json.loads(body)['models']:
+            request = json.dumps({'model': model['name'], 'keep_alive': 0}).encode()
+            status, _, _ = upstream(int(port), 'POST', '/api/generate', request)
+            if status != 200:
+                return False
+        return True
+    except (ValueError, KeyError):
+        return False
+
+
 def split_input(text):
     if not isinstance(text, str) or len(text) < 40:
         return None
@@ -171,6 +190,8 @@ def render(body):
             # The audiobook runner takes the same lock for its native GPU worker.
             with open(os.environ["FISH_GPU_LOCK"], "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                if not release_ollama():
+                    return 503, 'application/json', b'{"error":"Unable to release idle Ollama models"}'
                 return render_gpu(body, time.monotonic() + INFERENCE_TIMEOUT_SECONDS)
         if gpu_available():
             result = upstream(GPU_PORT, "POST", "/v1/audio/speech", body)
@@ -284,6 +305,8 @@ class Handler(BaseHTTPRequestHandler):
                 f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="speech.wav"\r\nContent-Type: audio/wav\r\n\r\n').encode() + wav + f'\r\n--{boundary}--\r\n'.encode()
         with generation_lock, open(os.environ["FISH_GPU_LOCK"], "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if not release_ollama():
+                return self.error(503, 'Unable to release idle Ollama models')
             if not gpu_available(time.monotonic() + INFERENCE_TIMEOUT_SECONDS):
                 return self.error(503, "Timed out waiting for verification GPU")
             result = upstream(GPU_PORT, "POST", "/v1/audio/transcriptions", body, f"multipart/form-data; boundary={boundary}")

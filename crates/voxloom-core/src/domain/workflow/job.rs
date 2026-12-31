@@ -257,6 +257,8 @@ pub enum JobCommand {
     Cancel,
     /// Restart recovery: an active job found after a crash goes back to the queue.
     Recover,
+    /// A controlled shutdown interrupted work without a generation failure.
+    PauseForShutdown,
 }
 
 impl JobCommand {
@@ -269,6 +271,7 @@ impl JobCommand {
             Self::Retry { .. } => "retry",
             Self::Cancel => "cancel",
             Self::Recover => "recover",
+            Self::PauseForShutdown => "pause for shutdown",
         }
     }
 }
@@ -401,6 +404,11 @@ impl Job {
                 } else {
                     self.state = S::Queued;
                 }
+            }
+            (JobCommand::PauseForShutdown, s) if s.is_active() => {
+                self.attempt = self.attempt.saturating_sub(1);
+                self.not_before = None;
+                self.state = S::Queued;
             }
             (_, s) => return Err(illegal(&command, s)),
         }
@@ -559,6 +567,22 @@ mod tests {
     }
 
     #[test]
+    fn controlled_shutdown_preserves_checkpoints_and_retry_budget() {
+        let now = Utc::now();
+        let mut j = job(1);
+        j.apply(JobCommand::Enqueue, now).unwrap();
+        j.apply(JobCommand::Start, now).unwrap();
+        j.checkpoint.mark_done(JobState::Extracting);
+        j.apply(JobCommand::Advance, now).unwrap();
+        j.apply(JobCommand::PauseForShutdown, now).unwrap();
+        assert_eq!(j.state, JobState::Queued);
+        assert_eq!(j.attempt, 0);
+        assert!(j.checkpoint.is_done(JobState::Extracting));
+        j.apply(JobCommand::Start, now).unwrap();
+        assert_eq!(j.attempt, 1);
+    }
+
+    #[test]
     fn state_string_round_trip() {
         for s in JobState::ALL {
             assert_eq!(s.as_str().parse::<JobState>().unwrap(), s);
@@ -580,6 +604,7 @@ mod tests {
             }),
             Just(JobCommand::Cancel),
             Just(JobCommand::Recover),
+            Just(JobCommand::PauseForShutdown),
         ]
     }
 

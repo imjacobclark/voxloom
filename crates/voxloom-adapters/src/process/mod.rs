@@ -51,6 +51,7 @@ fn default_passthrough() -> Vec<String> {
 pub struct Outcome {
     pub status_ok: bool,
     pub code: Option<i32>,
+    pub termination: String,
     pub tail: String,
 }
 
@@ -206,6 +207,7 @@ pub async fn run(
     Ok(Outcome {
         status_ok: status.success(),
         code: status.code(),
+        termination: status.to_string(),
         tail: text,
     })
 }
@@ -369,10 +371,10 @@ impl MediaGenerator for CommandGenerator {
             // Failure of the tool itself is usually deterministic for a given input, but GPU OOM
             // and the like are transient; allow the retry budget to decide.
             return Err(StageError::retryable(format!(
-                "{} exited with {:?}: {}",
+                "{} exited with {}: {}",
                 self.label,
-                out.code,
-                out.tail.trim()
+                out.termination,
+                generator_diagnostic(&out.tail)
             )));
         }
         // Tools such as ebook2audiobook nest output in subfolders; publish expects a flat directory.
@@ -394,6 +396,25 @@ impl MediaGenerator for CommandGenerator {
         }
         Ok(())
     }
+}
+
+/// Keep converter diagnostics concise and omit the narration printed by E2A.
+fn generator_diagnostic(output: &str) -> String {
+    let lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with(':') && !line.starts_with("TTS worker still busy")
+        })
+        .collect::<Vec<_>>();
+    lines
+        .iter()
+        .rev()
+        .take(6)
+        .rev()
+        .map(|line| line.chars().take(300).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Some tools write into a sub-folder. Move audio files found up to three levels down to the top of `root`

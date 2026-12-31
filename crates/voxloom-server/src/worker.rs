@@ -85,9 +85,15 @@ impl Worker {
         info!("worker shutting down; waiting for running jobs");
         let drain = async { while running.join_next().await.is_some() {} };
         if tokio::time::timeout(self.grace, drain).await.is_err() {
-            // Jobs still in an active state are requeued by recovery on the next start.
-            warn!("grace period elapsed; abandoning running jobs for restart recovery");
+            warn!("grace period elapsed; checkpointing running jobs for restart");
             running.abort_all();
+            while running.join_next().await.is_some() {}
+            if !self.reset.paused() {
+                match self.service.pause_for_shutdown().await {
+                    Ok(n) => info!(requeued = n, "jobs paused without consuming retry attempts"),
+                    Err(e) => warn!(error = %e, "shutdown recovery will be attempted on restart"),
+                }
+            }
         }
     }
 }

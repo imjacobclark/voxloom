@@ -102,6 +102,13 @@ in
       type = lib.types.str;
       description = "NVIDIA GPU UUID for Fish Audio.";
     };
+    ollamaQueue = {
+      enable = lib.mkEnableOption "shared scheduling of Ollama and Fish GPU inference";
+      port = lib.mkOption { type = lib.types.port; default = 11434; };
+      backendPort = lib.mkOption { type = lib.types.port; default = 11435; };
+      notebookPort = lib.mkOption { type = lib.types.port; default = 11436; };
+      notebookContext = lib.mkOption { type = lib.types.ints.positive; default = 32768; };
+    };
     nvidiaSmi = lib.mkOption {
       type = lib.types.str;
       description = "Path to nvidia-smi.";
@@ -136,15 +143,19 @@ in
         assertion = lib.elem "fish-audio-research-license" cfg.models.acceptedLicences;
         message = "Fish Audio S2 Pro requires acceptance of the fish-audio-research-license.";
       }
+      {
+        assertion = !fish.ollamaQueue.enable || fish.gpuOnly;
+        message = "Shared Ollama scheduling requires the GPU-only Fish router.";
+      }
     ];
     systemd.tmpfiles.rules = [ "d ${runtime} 0750 ${cfg.user} ${cfg.group} -" ];
     systemd.services.voxloom = {
       requires = [ "voxloom-fish-prepare.service" ];
-      wants = [ "voxloom-fish-router.service" ];
+      wants = [ "voxloom-fish-router.service" ] ++ lib.optional fish.ollamaQueue.enable "voxloom-ollama-queue.service";
       after = [
         "voxloom-fish-prepare.service"
         "voxloom-fish-router.service"
-      ];
+      ] ++ lib.optional fish.ollamaQueue.enable "voxloom-ollama-queue.service";
     };
     systemd.services.voxloom-fish-prepare = {
       description = "Prepare Fish Audio model and synthetic reference voices";
@@ -241,11 +252,38 @@ in
         FISH_VOICES = voices;
         FISH_REFERENCE_TEXT = referenceText;
         FISH_STUDIO_REFERENCE_TEXT = studioReferenceText;
+      } // lib.optionalAttrs fish.ollamaQueue.enable {
+        OLLAMA_BACKEND_PORT = toString fish.ollamaQueue.backendPort;
       };
       serviceConfig = {
         User = cfg.user;
         Group = cfg.group;
         ExecStart = "${pkgs.python3}/bin/python3 ${./fish-proxy.py}";
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
+    services.ollama = lib.mkIf fish.ollamaQueue.enable {
+      host = lib.mkForce "127.0.0.1";
+      port = lib.mkForce fish.ollamaQueue.backendPort;
+    };
+    systemd.services.voxloom-ollama-queue = lib.mkIf fish.ollamaQueue.enable {
+      description = "Shared Ollama and Fish inference queue";
+      wantedBy = [ "multi-user.target" ];
+      requires = [ "ollama.service" "voxloom-fish-prepare.service" ];
+      after = [ "ollama.service" "voxloom-fish-prepare.service" ];
+      environment = {
+        OLLAMA_BACKEND_PORT = toString fish.ollamaQueue.backendPort;
+        OLLAMA_QUEUE_PORT = toString fish.ollamaQueue.port;
+        OLLAMA_NOTEBOOK_PORT = toString fish.ollamaQueue.notebookPort;
+        OLLAMA_NOTEBOOK_CONTEXT = toString fish.ollamaQueue.notebookContext;
+        FISH_BACKEND_PORT = toString (fish.port + 1);
+        FISH_GPU_LOCK = "${runtime}/fish-gpu.lock";
+      };
+      serviceConfig = {
+        User = cfg.user;
+        Group = cfg.group;
+        ExecStart = "${pkgs.python3}/bin/python3 ${./ollama-queue.py}";
         Restart = "on-failure";
         RestartSec = 5;
       };
