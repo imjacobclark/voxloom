@@ -703,7 +703,8 @@ impl MediaGenerator for OpenNotebookGenerator {
                 format!("Episode {} of {}", i + 1, inputs.len()),
             )
             .await;
-            let _ = tokio::fs::write(dir.join("generation-device"), "Auto (Notebook)").await;
+            let device = if ctx.checkpoint.get("turbo_model_id").is_some() { "OpenRouter (Notebook)" } else { "Auto (Notebook)" };
+            let _ = tokio::fs::write(dir.join("generation-device"), device).await;
             let text = tokio::fs::read_to_string(path)
                 .await
                 .map_err(|e| StageError::retryable(e.to_string()))?;
@@ -720,7 +721,7 @@ impl MediaGenerator for OpenNotebookGenerator {
                 let external: Vec<String> = ctx.checkpoint.get("notebook_external_source_ids").and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default();
                 let mut source_ids = ctx.checkpoint.get("notebook_source_id").map(str::to_owned).into_iter().collect::<Vec<_>>();
                 source_ids.extend(external.iter().cloned());
-                json!({"source_ids":source_ids,"external_source_ids":external,"research_note_ids":selected,"trace_job":ctx.job.id.to_string(),"format":if self.cfg.series { "chapter_companion" } else { ctx.checkpoint.get("podcast_format").unwrap_or("deep_dive") }})
+                json!({"source_ids":source_ids,"external_source_ids":external,"research_note_ids":selected,"trace_job":ctx.job.id.to_string(),"turbo_model_id":ctx.checkpoint.get("turbo_model_id"),"format":if self.cfg.series { "chapter_companion" } else { ctx.checkpoint.get("podcast_format").unwrap_or("deep_dive") }})
             });
             let id = self
                 .ensure_episode(

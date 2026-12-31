@@ -162,9 +162,10 @@ def verify(url, key, expected, path):
     return {'similarity': similarity, 'largest_omission': omissions, 'passed': bool(actual) and similarity >= 0.80 and omissions < 8}
 
 
-async def render_dialogue(transcript, voices, tts_config, output_dir, episode_name=None):
+async def render_dialogue(transcript, voices, tts_config, output_dir, episode_name=None, turbo=False):
     from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode
-    url = tts_config.get('base_url', '').rstrip('/')
+    url = (os.getenv('VOXLOOM_TURBO_TTS_URL','') if turbo else tts_config.get('base_url', '')).rstrip('/')
+    model = 'fish-audio/s2-pro' if turbo else 'fish_audio_s2_pro'
     if not url:
         raise ValueError('Fish router base_url is missing')
     if not url.endswith('/v1'):
@@ -177,11 +178,11 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
     timeline = []
     voices = {speaker: STUDIO_VOICES.get(voice, voice) for speaker, voice in voices.items()}
     for index, (voice_ids, input_text, transition) in enumerate(batches(transcript, voices)):
-        payload = {'model': 'fish_audio_s2_pro', 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
+        payload = {'model': model, 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
         target = clips / f'{index:05}-{digest}.mp3'
         for attempt in range(3):
-            trace = TraceStep(job_from_episode(episode_name), f'Fish speech batch {index + 1}', 'fish_audio_s2_pro', prompt=input_text, input={'voices': voice_ids, 'attempt': attempt + 1})
+            trace = TraceStep(job_from_episode(episode_name), f'Fish speech batch {index + 1}', 'openrouter/fish-audio/s2-pro' if turbo else model, prompt=input_text, input={'voices': voice_ids, 'attempt': attempt + 1})
             try:
                 if not target.is_file():
                     await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)

@@ -108,6 +108,13 @@ let
     export VOXLOOM_REQUIRE_CUDA=1
     export VOXLOOM_GPU_UUID=${lib.escapeShellArg fish.gpuUuid}
     export VOXLOOM_FISH_ROUTER=http://127.0.0.1:${toString fish.port}/v1/audio/speech
+    ${lib.optionalString (cfg.credentials ? openrouter-key) ''
+      if ${pkgs.jq}/bin/jq -e '.state == "completed" and .mode == "turbo"' /var/lib/${cfg.stateDirectoryName}/reset-status.json >/dev/null 2>&1; then
+        export VOXLOOM_FISH_ROUTER=http://127.0.0.1:${toString fish.turboPort}/v1/audio/speech
+        export VOXLOOM_FISH_MODEL=fish-audio/s2-pro
+        printf '%s\n' 'OpenRouter Fish S2 Pro' > "$device_file"
+      fi
+    ''}
     export VOXLOOM_TRACE_JOB=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$output")")
     export VOXLOOM_TRACE_DIR="$(${pkgs.coreutils}/bin/dirname "$(${pkgs.coreutils}/bin/dirname "$output")")/.pipeline-traces"
     CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA

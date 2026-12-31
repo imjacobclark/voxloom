@@ -17,9 +17,9 @@
 +                    raise ValueError('Expected a speech request')
 +                url = os.environ['VOXLOOM_FISH_ROUTER']
 +                from voxloom_narration import direct_narration
-+                body = json.dumps({'model': 'fish_audio_s2_pro', 'input': direct_narration(req['text']),
++                body = json.dumps({'model': os.environ.get('VOXLOOM_FISH_MODEL', 'fish_audio_s2_pro'), 'input': direct_narration(req['text']),
 +                                   'voice': 'studio_narrator', 'response_format': 'wav'}).encode()
-+                trace = TraceStep(os.environ.get('VOXLOOM_TRACE_JOB'), 'Audiobook speech passage', 'fish_audio_s2_pro',
++                trace = TraceStep(os.environ.get('VOXLOOM_TRACE_JOB'), 'Audiobook speech passage', 'openrouter/fish-audio/s2-pro' if os.environ.get('VOXLOOM_FISH_MODEL') else 'fish_audio_s2_pro',
 +                                  prompt=json.loads(body)['input'], input={'voice': 'studio_narrator'})
 +                request = urllib.request.Request(url, data=body, headers={'Content-Type': 'application/json'})
 +                with urllib.request.urlopen(request, timeout=172800) as response:

@@ -7,6 +7,7 @@ pub mod error;
 pub mod metrics;
 pub mod pastes;
 pub mod reset;
+pub mod turbo;
 pub mod state;
 pub mod telemetry;
 pub mod ui;

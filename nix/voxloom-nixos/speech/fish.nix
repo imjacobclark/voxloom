@@ -125,6 +125,7 @@ in
       type = lib.types.port;
       default = 8890;
     };
+    turboPort = lib.mkOption { type = lib.types.port; default = 8893; };
     gpuOnly = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -138,6 +139,7 @@ in
     };
   };
   config = lib.mkIf (cfg.enable && fish.enable) {
+    services.voxloom.settings.storage.turbo_api_key.file = lib.mkIf (cfg.credentials ? openrouter-key) "/run/credentials/voxloom.service/openrouter-key";
     assertions = [
       {
         assertion = lib.elem "fish-audio-research-license" cfg.models.acceptedLicences;
@@ -254,11 +256,15 @@ in
         FISH_STUDIO_REFERENCE_TEXT = studioReferenceText;
       } // lib.optionalAttrs fish.ollamaQueue.enable {
         OLLAMA_BACKEND_PORT = toString fish.ollamaQueue.backendPort;
+      } // lib.optionalAttrs (cfg.credentials ? openrouter-key) {
+        FISH_TURBO_PORT = toString fish.turboPort;
+        VOXLOOM_RESET_STATUS = "/var/lib/${cfg.stateDirectoryName}/reset-status.json";
       };
       serviceConfig = {
         User = cfg.user;
         Group = cfg.group;
         ExecStart = "${pkgs.python3}/bin/python3 ${./fish-proxy.py}";
+        LoadCredential = lib.optional (cfg.credentials ? openrouter-key) "openrouter-key:${cfg.credentials.openrouter-key}";
         Restart = "on-failure";
         RestartSec = 5;
       };

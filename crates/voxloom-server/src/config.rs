@@ -93,6 +93,7 @@ pub struct AuthConfig {
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
     pub data_dir: PathBuf,
+    pub turbo_api_key: Option<SecretRef>,
     pub paste_epub_command: Option<PathBuf>,
     pub reset_command: Option<PathBuf>,
     pub reset_scratch_dir: Option<PathBuf>,

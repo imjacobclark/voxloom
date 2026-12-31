@@ -9,6 +9,10 @@ import subprocess
 import threading
 import time
 import wave
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -26,6 +30,7 @@ MAX_GPU_TEXT_BYTES = int(os.environ.get('FISH_MAX_TEXT_BYTES', '600'))
 LEGACY_VOICES = ('af_heart', 'am_michael')
 STUDIO_VOICES = ('studio_host_a', 'studio_host_b', 'studio_narrator')
 VOICES = LEGACY_VOICES + STUDIO_VOICES
+TURBO_MODEL = 'fish-audio/s2-pro'
 generation_lock = threading.Lock()
 last_gpu_use = 0.0
 
@@ -203,6 +208,58 @@ def render(body):
         return upstream(CPU_PORT, "POST", "/v1/audio/speech", body)
 
 
+def turbo_enabled():
+    try:
+        state = json.loads(Path(os.environ['VOXLOOM_RESET_STATUS']).read_text())
+        return state.get('state') == 'completed' and state.get('mode') == 'turbo'
+    except (OSError, KeyError, ValueError):
+        return False
+
+
+def cloud_turn(text, voice):
+    """Use one synthetic reference per turn; Fish cannot combine cloned references."""
+    if not turbo_enabled():
+        raise ValueError('Turbo Mode is no longer active')
+    reference = Path(os.environ['FISH_VOICES']) / (voice + '.wav')
+    key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'openrouter-key').read_text().strip()
+    payload = {'model': TURBO_MODEL, 'input': text, 'response_format': 'mp3',
+               'provider': {'only': ['fish-audio']},
+               'input_references': [{'type':'input_audio','input_audio':{'data':'data:audio/wav;base64,' + base64.b64encode(reference.read_bytes()).decode()}},
+                                    {'type':'text','text':reference_text(voice)}]}
+    request = Request('https://openrouter.ai/api/v1/audio/speech', json.dumps(payload).encode(),
+                      {'Authorization':'Bearer ' + key, 'Content-Type':'application/json'})
+    with urlopen(request, timeout=300) as response:
+        mp3 = response.read(32*1024*1024 + 1)
+    if not mp3 or len(mp3) > 32*1024*1024:
+        raise ValueError('Invalid cloud speech length')
+    pcm = subprocess.run([os.environ['FFMPEG'], '-nostdin', '-v', 'error', '-i', 'pipe:0', '-ac', '1', '-ar', '24000', '-f', 's16le', 'pipe:1'], input=mp3, capture_output=True, check=True, timeout=120).stdout
+    output = io.BytesIO()
+    with wave.open(output, 'wb') as target:
+        target.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
+        target.writeframes(pcm)
+    return output.getvalue()
+
+
+def render_cloud(text, voice, voices):
+    if not turbo_enabled():
+        return 409, 'application/json', b'{"error":"Turbo Mode is not active"}'
+    if voices:
+        parts = re.split(r'<\|speaker:(\d+)\|>', text)
+        turns = [(parts[i+1].strip(), voices[int(parts[i])]) for i in range(1,len(parts),2) if parts[i+1].strip()]
+    else:
+        turns = [(text, voice)]
+    if not turns:
+        return 400, 'application/json', b'{"error":"No speech turns"}'
+    try:
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            audio = list(executor.map(lambda turn: cloud_turn(*turn), turns))
+        return join_wav(audio)
+    except HTTPError as error:
+        return error.code, 'application/json', json.dumps({'error': f'OpenRouter Fish returned HTTP {error.code}'}).encode()
+    except (OSError, ValueError, subprocess.SubprocessError, wave.Error):
+        return 502, 'application/json', b'{"error":"OpenRouter Fish speech request failed"}'
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_result(self, status, content_type, body):
         self.send_response(status)
@@ -242,8 +299,9 @@ class Handler(BaseHTTPRequestHandler):
         if output_format not in ("wav", "mp3"):
             self.error(400, "Use wav or mp3 for response_format")
             return
-        if body.get("model") != "fish_audio_s2_pro":
-            self.error(400, "Use model fish_audio_s2_pro")
+        turbo = getattr(self.server, 'turbo', False)
+        if body.get("model") != (TURBO_MODEL if turbo else "fish_audio_s2_pro"):
+            self.error(400, f"Use model {TURBO_MODEL if turbo else 'fish_audio_s2_pro'}")
             return
         voices = body.get("voices")
         if body.get("voice") not in (None, "", *VOICES) or "voice_ref" in body or "reference_text" in body or "options" in body:
@@ -262,18 +320,21 @@ class Handler(BaseHTTPRequestHandler):
             if not re.match(r'<\|speaker:\d+\|>', text) or any(int(tag) >= len(voices) for tag in tags):
                 self.error(400, "Speaker tags must reference the configured voice list")
                 return
-        body = {
-            "model": "fish_audio_s2_pro",
-            "input": text,
-            "response_format": "wav",
-            "voice_ref": {"type": "path", "path": os.path.join(os.environ["FISH_VOICES"], voice + ".wav")},
-            "reference_text": reference_text(voice),
-        }
-        if voices is not None:
-            del body["voice_ref"]
-            del body["reference_text"]
-            body["options"] = {"multi_reference_cond": [{"audio": os.path.join(os.environ["FISH_VOICES"], v + ".wav"), "text": reference_text(v)} for v in voices], "text_chunk_mode": "tag_aware"}
-        status, content_type, audio = render(json.dumps(body).encode())
+        if turbo:
+            status, content_type, audio = render_cloud(text, voice, voices)
+        else:
+            body = {
+                "model": "fish_audio_s2_pro",
+                "input": text,
+                "response_format": "wav",
+                "voice_ref": {"type": "path", "path": os.path.join(os.environ["FISH_VOICES"], voice + ".wav")},
+                "reference_text": reference_text(voice),
+            }
+            if voices is not None:
+                del body["voice_ref"]
+                del body["reference_text"]
+                body["options"] = {"multi_reference_cond": [{"audio": os.path.join(os.environ["FISH_VOICES"], v + ".wav"), "text": reference_text(v)} for v in voices], "text_chunk_mode": "tag_aware"}
+            status, content_type, audio = render(json.dumps(body).encode())
         if status == 200 and output_format == "mp3":
             try:
                 audio = subprocess.run(
@@ -314,4 +375,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if os.getenv('FISH_TURBO_PORT'):
+        turbo = ThreadingHTTPServer(('127.0.0.1', int(os.environ['FISH_TURBO_PORT'])), Handler)
+        turbo.turbo = True
+        threading.Thread(target=turbo.serve_forever, daemon=True).start()
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

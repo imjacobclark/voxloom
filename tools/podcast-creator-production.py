@@ -68,7 +68,7 @@ replace('        result = await _invoke_and_parse(transcript_prompt_rendered)\n 
         transcript.extend(result.transcript)''')
 replace('    # Build retry decorator from configurable settings\n    configurable = config.get("configurable", {})\n    retry_cfg = get_retry_config(configurable)\n    tts_retry', '''    if tts_model == "fish_audio_s2_pro" and "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
         from open_notebook.voxloom_dialogue import render_dialogue
-        return {"audio_clips": await render_dialogue(transcript, voices, tts_config, output_dir, state["episode_name"])}
+        return {"audio_clips": await render_dialogue(transcript, voices, tts_config, output_dir, state["episode_name"], turbo="VOXLOOM_TURBO_PRODUCTION" in state["briefing"])}
 
     # Build retry decorator from configurable settings
     configurable = config.get("configurable", {})

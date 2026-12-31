@@ -141,13 +141,37 @@ function App() {
   const [bookmarkError, setBookmarkError] = useState('')
   const [savingBookmark, setSavingBookmark] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
+  const [turboReset, setTurboReset] = useState(false)
+  const [turboEstimate, setTurboEstimate] = useState(null)
+  const [estimateError, setEstimateError] = useState('')
   const [resetConfirmation, setResetConfirmation] = useState('')
   const resetting = ['running', 'failed'].includes(data.reset?.state)
+  const requiredConfirmation = turboReset ? 'RESET TURBO' : 'RESET'
+  const retryTurbo = data.reset?.state === 'failed' && data.reset.mode === 'turbo'
+  const usd = value => new Intl.NumberFormat('en-US', { style:'currency', currency:'USD' }).format(value)
+  async function calculateTurbo() {
+    setEstimateError(''); setTurboEstimate(null)
+    try { setTurboEstimate(await api('/library/turbo/estimate?calculate=true')) }
+    catch(e) { setEstimateError(e.message) }
+  }
+  useEffect(() => {
+    if (!confirmReset || !turboReset || turboEstimate?.state !== 'running') return
+    let active = true
+    const timer = setInterval(async()=>{
+      try { const estimate = await api('/library/turbo/estimate'); if(active) setTurboEstimate(estimate) }
+      catch(e) { if(active) setEstimateError(e.message) }
+    }, 2000)
+    return ()=>{active=false;clearInterval(timer)}
+  }, [confirmReset,turboReset,turboEstimate?.state])
+  function openReset(turbo) {
+    setTurboReset(turbo); setResetConfirmation(''); setConfirmReset(true)
+    if (turbo && !retryTurbo) calculateTurbo()
+  }
   async function resetLibrary(event) {
     event.preventDefault()
     setBusy(true)
     try {
-      await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation }) })
+      await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation, turbo:turboReset }) })
       setConfirmReset(false)
       setResetConfirmation('')
       await load()
@@ -292,12 +316,13 @@ function App() {
         {data.pastes.entries.filter(p=>!p.book_id||p.state!=='imported').map(p=><div key={p.id} className="mt-3 rounded-md border p-3 flex flex-wrap gap-2 items-center"><span className="text-sm font-medium">{p.title}</span><Status state={p.state}/>{p.error&&<span className="text-xs text-destructive">{p.error}</span>}{['failed','uploading','verifying'].includes(p.state)&&<Button size="sm" variant="outline" disabled={resetting} onClick={()=>mutate(`/content/pastes/${p.id}/retry`)}>Retry import</Button>}</div>)}
       </CardContent></Card>}
       {inspect&&<PipelineInspector key={inspect.id} book={inspect} onClose={closeInspection}/>}
-      {page==='settings' && data.reset?.enabled && <Card className="gap-4"><CardHeader><CardTitle>Library maintenance</CardTitle></CardHeader><CardContent><p className="mb-4 text-sm text-muted-foreground">Reset generated media and research, then queue the library again.</p><Button variant="destructive" disabled={busy || data.reset.state==='running'} onClick={()=>setConfirmReset(true)}>{data.reset.state==='failed'?'Retry library reset':'Reset and regenerate'}</Button></CardContent></Card>}
-      <Dialog open={confirmReset} onOpenChange={open=>{setConfirmReset(open);if(!open)setResetConfirmation('')}}><DialogContent><DialogTitle className="mb-3 text-xl font-semibold">Reset and regenerate library?</DialogTitle>
+      {page==='settings' && data.reset?.enabled && <Card className="gap-4"><CardHeader><CardTitle>Library maintenance</CardTitle></CardHeader><CardContent className="space-y-4"><p className="text-sm text-muted-foreground">Active generation mode: <strong>{data.reset.mode==='turbo'?'Turbo · OpenRouter':'Local · P100'}</strong></p><div className="flex flex-wrap gap-3"><Button variant="destructive" disabled={busy || data.reset.state==='running' || retryTurbo} onClick={()=>openReset(false)}>{data.reset.state==='failed'?'Retry library reset':'Reset and regenerate'}</Button>{data.reset.turbo_enabled&&<Button variant="outline" disabled={busy || data.reset.state==='running' || (data.reset.state==='failed'&&!retryTurbo)} onClick={()=>openReset(true)}>{retryTurbo?'Retry Turbo reset':'Reset & Regenerate in Turbo Mode'}</Button>}</div>{data.reset.turbo_enabled&&<p className="text-sm text-muted-foreground">Turbo uses Qwen4 35B A3B and Fish S2 Pro through OpenRouter. Review the estimated cost before starting.</p>}</CardContent></Card>}
+      <Dialog open={confirmReset} onOpenChange={open=>{setConfirmReset(open);if(!open)setResetConfirmation('')}}><DialogContent><DialogTitle className="mb-3 text-xl font-semibold">{turboReset?'Reset & Regenerate in Turbo Mode':'Reset and regenerate library?'}</DialogTitle>
         <DialogDescription asChild>
         <p className="mb-4 text-sm text-muted-foreground">Stop generation, remove Voxloom-generated audio, Notebook sources and research notes, and queue the entire library again. Original ebooks, bookmarks and manual Notebook content are preserved.</p>
         </DialogDescription>
-        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type RESET to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== 'RESET'}>Reset library</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
+        {turboReset&&<div className="mb-4 space-y-3 rounded-lg border bg-muted p-4"><h3 className="font-semibold">Estimated OpenRouter cost</h3><p className="text-sm text-muted-foreground">Your content will be sent to OpenRouter for paid research, dialogue and speech. Embeddings and quality checks remain local. New content will also use Turbo Mode until you reset in local mode.</p>{retryTurbo?<p className="text-sm">Resume the previously confirmed Turbo reset.</p>:turboEstimate?.state==='completed'?<><p className="text-2xl font-semibold tabular-nums">{usd(turboEstimate.low_usd)} – {usd(turboEstimate.high_usd)}</p><p className="text-xs text-muted-foreground">{turboEstimate.measured} of {turboEstimate.books} sources measured · {turboEstimate.podcasts} podcasts. Based on cleaned text, expected transcript lengths and current API prices. Actual charges vary with reasoning, speech length and retries.</p><p className="text-xs text-muted-foreground">Fish: {usd(turboEstimate.speech_per_million_bytes)} / million bytes · Qwen: {usd(turboEstimate.input_per_million_tokens)} input and {usd(turboEstimate.output_per_million_tokens)} output / million tokens.</p>{turboEstimate.missing>0&&<p className="text-sm text-destructive">{turboEstimate.missing} sources could not be measured. Their narration is excluded from the estimate.</p>}<Button variant="outline" size="sm" onClick={calculateTurbo}>Recalculate</Button></>:turboEstimate?.state==='failed'||estimateError?<><p role="alert" className="text-sm text-destructive">{estimateError||turboEstimate?.message}</p><Button variant="outline" onClick={calculateTurbo}>Retry estimate</Button></>:<p role="status" className="text-sm">Measuring library text… {turboEstimate?.books?`${turboEstimate.measured+turboEstimate.missing} / ${turboEstimate.books}`:''}</p>}</div>}
+        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type {requiredConfirmation} to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== requiredConfirmation || (turboReset&&!retryTurbo&&turboEstimate?.state!=='completed')}>{turboReset?'Start paid regeneration':'Reset library'}</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
       </DialogContent></Dialog>
       {page==='overview' && <><div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
         {stats.map(({label, value, icon: Icon}) => <Card key={label} className="gap-2 py-4"><CardHeader className="flex flex-row items-center justify-between px-5"><CardTitle className="text-sm font-medium text-muted-foreground">{label}</CardTitle><Icon aria-hidden="true" className="size-4 text-muted-foreground" /></CardHeader><CardContent className="px-5"><p className="text-3xl font-semibold tabular-nums">{updated?value:'—'}</p></CardContent></Card>)}

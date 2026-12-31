@@ -111,6 +111,54 @@ fn fingerprint(book: &Book) -> String {
 }
 
 impl NotebookLibrary {
+    pub async fn turbo_model(&self) -> Option<String> {
+        let state = self.links_root.parent()?.join("reset-status.json");
+        let value: Value = serde_json::from_slice(&tokio::fs::read(state).await.ok()?).ok()?;
+        if value["state"] == "completed" && value["mode"] == "turbo" {
+            value["turbo_model_id"].as_str().map(str::to_owned)
+        } else {
+            None
+        }
+    }
+
+    pub async fn ensure_turbo_model(&self) -> Result<String, StageError> {
+        let models: Vec<Value> = self.send(self.request(Method::GET, "/api/models")).await?;
+        if let Some(model) = models.iter().find(|m| m["provider"] == "openrouter" && m["name"] == "qwen/qwen4-35b-a3b" && m["type"] == "language") {
+            return model["id"].as_str().map(str::to_owned).ok_or_else(|| error("Turbo model has no identifier"));
+        }
+        let credential = models.iter().find(|m| m["provider"] == "openrouter" && m["credential"].is_string())
+            .and_then(|m| m["credential"].as_str()).ok_or_else(|| error("OpenNotebook has no OpenRouter credential"))?;
+        let model: Value = self.send(self.request(Method::POST, "/api/models").json(&json!({"name":"qwen/qwen4-35b-a3b", "provider":"openrouter", "type":"language", "credential":credential}))).await?;
+        model["id"].as_str().map(str::to_owned).ok_or_else(|| error("Turbo model has no identifier"))
+    }
+
+    pub async fn turbo_rates(&self) -> Result<(f64, f64, f64), StageError> {
+        let prices: Value = self.http.get("https://openrouter.ai/api/v1/models").timeout(Duration::from_secs(15)).send().await.map_err(|_| error("OpenRouter pricing unavailable"))?.error_for_status().map_err(|_| error("OpenRouter pricing unavailable"))?.json().await.map_err(|_| error("Invalid OpenRouter pricing"))?;
+        let speech: Value = self.http.get("https://openrouter.ai/api/v1/models?output_modalities=speech").timeout(Duration::from_secs(15)).send().await.map_err(|_| error("OpenRouter speech pricing unavailable"))?.error_for_status().map_err(|_| error("OpenRouter speech pricing unavailable"))?.json().await.map_err(|_| error("Invalid OpenRouter speech pricing"))?;
+        let rate = |models: &Value, model: &str, field: &str| -> Result<f64, StageError> {
+            models["data"].as_array().and_then(|models| models.iter().find(|m| m["id"] == model)).and_then(|m| m["pricing"][field].as_str()).and_then(|p| p.parse::<f64>().ok()).filter(|p| p.is_finite() && *p >= 0.0).ok_or_else(|| error("Requested OpenRouter model pricing is unavailable"))
+        };
+        Ok((rate(&prices,"qwen/qwen4-35b-a3b","prompt")?, rate(&prices,"qwen/qwen4-35b-a3b","completion")?, rate(&speech,"fish-audio/s2-pro","prompt")?))
+    }
+
+    pub async fn verify_turbo_key(&self, key: &Secret) -> Result<(), StageError> {
+        self.http.get("https://openrouter.ai/api/v1/key").bearer_auth(key.expose()).timeout(Duration::from_secs(15)).send().await.map_err(|_| error("OpenRouter credential check failed"))?.error_for_status().map_err(|_| error("OpenRouter credential was rejected"))?;
+        Ok(())
+    }
+
+    /// Extract the same cleaned text used for narration without submitting any inference.
+    pub async fn estimate_book_bytes(&self, book: &Book, scratch: &Path) -> Result<u64, StageError> {
+        tokio::fs::create_dir_all(scratch).await.map_err(|e| error(e.to_string()))?;
+        let result = async {
+            let input = scratch.join("input");
+            tokio::fs::create_dir_all(&input).await.map_err(|e| error(e.to_string()))?;
+            let filename = self.source.fetch(book, &input).await?;
+            let extracted = self.extractor.extract(&input.join(filename), scratch).await?;
+            Ok(tokio::fs::metadata(extracted.book).await.map_err(|e| error(e.to_string()))?.len())
+        }.await;
+        let _ = tokio::fs::remove_dir_all(scratch).await;
+        result
+    }
     pub fn new(
         base: Url,
         public_base: Url,
@@ -389,7 +437,9 @@ impl NotebookLibrary {
     }
 
     async fn transform(&self, cache: &Path, id: &str, text: &str, job: JobId, stage: &str) -> Result<String, StageError> {
-        let digest = hex::encode(Sha256::digest(format!("{id}\0{text}").as_bytes()));
+        let model = self.turbo_model().await;
+        let cache_key = match &model { Some(model) => format!("{id}\0{model}\0{text}"), None => format!("{id}\0{text}") };
+        let digest = hex::encode(Sha256::digest(cache_key.as_bytes()));
         let path = cache.join(format!("{digest}.txt"));
         if let Ok(saved) = tokio::fs::read_to_string(&path).await {
             if !saved.trim().is_empty() {
@@ -400,7 +450,7 @@ impl NotebookLibrary {
             .send(
                 self.request(Method::POST, "/api/transformations/execute")
                     .timeout(Duration::from_secs(1200))
-                    .json(&json!({"transformation_id": id, "input_text": text, "voxloom_trace_job": job.to_string(), "voxloom_trace_stage":stage})),
+                    .json(&json!({"transformation_id": id, "model_id":model, "input_text": text, "voxloom_trace_job": job.to_string(), "voxloom_trace_stage":stage})),
             )
             .await?;
         let output = result["output"]
@@ -619,8 +669,11 @@ impl NotebookLibrary {
         let models: Vec<Value> = self.send(self.request(Method::GET, "/api/models")).await?;
         let defaults: Value = self.send(self.request(Method::GET, "/api/models/defaults")).await?;
         let mut local = models.iter().filter(|m| m["provider"] == "ollama" && m["type"] == "language");
-        let model = local.clone().find(|m| m["id"] == defaults["default_transformation_model"]).or_else(||local.next())
-            .and_then(|m| m["id"].as_str()).ok_or_else(|| error("No local research topic model configured"))?;
+        let model = match self.turbo_model().await {
+            Some(model) => model,
+            None => local.clone().find(|m| m["id"] == defaults["default_transformation_model"]).or_else(||local.next())
+                .and_then(|m| m["id"].as_str()).ok_or_else(|| error("No local research topic model configured"))?.to_owned(),
+        };
         let transformations: Vec<Value> = self.send(self.request(Method::GET, "/api/transformations")).await?;
         let topic = if let Some(existing) = transformations.iter().find(|t| t["name"] == "Voxloom pasted topic research v1") {
             existing.clone()
@@ -969,6 +1022,9 @@ impl LinkedGenerator {
             .checkpoint
             .get("text")
             .map(|path| self.work_root.join(ctx.job.id.to_string()).join(path));
+        if let Some(model) = self.library.turbo_model().await {
+            ctx.checkpoint.set("turbo_model_id", model);
+        }
         let embedding_model = self.library.embedding_model().await;
         let trace = crate::pipeline::Step::start(&self.work_root, ctx.job.id, "Searchable notebook source", embedding_model.as_deref(), json!({"title":ctx.book.title.as_str(),"external_id":ctx.book.external_id.as_str()}));
         let mut link = match self.library.ensure(ctx.book, text.as_deref()).await { Ok(link) => { trace.finish(json!({"notebook_id":link.notebook_id,"source_id":link.source_id,"notebook_url":link.notebook_url})); link }, Err(e) => { trace.fail(&e.message); return Err(e); } };

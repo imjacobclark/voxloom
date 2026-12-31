@@ -16,6 +16,16 @@ pub struct ResetStatus {
     pub state: String,
     pub run_id: Option<String>,
     pub message: Option<String>,
+    #[serde(default)]
+    pub turbo_enabled: bool,
+    #[serde(default = "local_mode")]
+    pub mode: String,
+    #[serde(default)]
+    pub turbo_model_id: Option<String>,
+}
+
+fn local_mode() -> String {
+    "local".into()
 }
 
 pub struct ResetControl {
@@ -26,12 +36,20 @@ pub struct ResetControl {
     path: PathBuf,
     command: Option<PathBuf>,
     input: Option<Value>,
+    turbo_key: Option<voxloom_adapters::secret::Secret>,
+    estimate: Mutex<crate::turbo::Estimate>,
 }
 
 impl ResetControl {
     pub async fn new(config: &Config) -> Result<Arc<Self>, String> {
         let path = config.storage.data_dir.join("reset-status.json");
         let command = config.storage.reset_command.clone();
+        let turbo_key = config
+            .storage
+            .turbo_api_key
+            .as_ref()
+            .map(|key| key.resolve())
+            .transpose()?;
         let input = match (
             &command,
             &config.source,
@@ -94,10 +112,14 @@ impl ResetControl {
                 state: "idle".into(),
                 run_id: None,
                 message: None,
+                turbo_enabled: false,
+                mode: local_mode(),
+                turbo_model_id: None,
             },
             Err(e) => return Err(e.to_string()),
         };
         status.enabled = input.is_some();
+        status.turbo_enabled = status.enabled && turbo_key.is_some();
         let (pause, _) = watch::channel(matches!(status.state.as_str(), "running" | "failed"));
         let (maintenance, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -108,6 +130,8 @@ impl ResetControl {
             path,
             command,
             input,
+            turbo_key,
+            estimate: Mutex::new(crate::turbo::Estimate::default()),
         }))
     }
 
@@ -285,7 +309,36 @@ impl ResetControl {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn start(self: &Arc<Self>, app: AppState) -> Result<ResetStatus, String> {
+    pub async fn estimate(
+        self: &Arc<Self>,
+        app: AppState,
+        calculate: bool,
+    ) -> crate::turbo::Estimate {
+        let mut estimate = self.estimate.lock().await;
+        if calculate && estimate.state != "running" && self.turbo_key.is_some() {
+            *estimate = crate::turbo::Estimate {
+                state: "running".into(),
+                ..Default::default()
+            };
+            let control = self.clone();
+            let scratch = self.path.with_file_name("turbo-estimate");
+            tokio::spawn(async move {
+                if let Err(error) = crate::turbo::calculate(&app, &scratch, &control.estimate).await
+                {
+                    let mut estimate = control.estimate.lock().await;
+                    estimate.state = "failed".into();
+                    estimate.message = Some(error);
+                }
+            });
+        }
+        estimate.clone()
+    }
+
+    pub async fn start(
+        self: &Arc<Self>,
+        app: AppState,
+        turbo: bool,
+    ) -> Result<ResetStatus, String> {
         let mut status = self.status.lock().await;
         if !status.enabled {
             return Err("Library reset is not configured".into());
@@ -293,6 +346,27 @@ impl ResetControl {
         if status.state == "running" {
             return Err("A library reset is already running".into());
         }
+        let mode = if turbo { "turbo" } else { "local" };
+        if status.state == "failed" && status.mode != mode {
+            return Err("Retry the interrupted reset in its original mode".into());
+        }
+        let turbo_model_id = if turbo {
+            let key = self
+                .turbo_key
+                .as_ref()
+                .ok_or("Turbo Mode is not configured")?;
+            let library = app
+                .notebook_library
+                .as_ref()
+                .ok_or("Notebook library is unavailable")?;
+            if status.state != "failed" && self.estimate.lock().await.state != "completed" {
+                return Err("Calculate the library estimate before starting Turbo Mode".into());
+            }
+            library.verify_turbo_key(key).await.map_err(|e| e.message)?;
+            Some(library.ensure_turbo_model().await.map_err(|e| e.message)?)
+        } else {
+            None
+        };
         let run_id = if status.state == "failed" {
             status.run_id.clone().ok_or("Missing reset identifier")?
         } else {
@@ -303,6 +377,9 @@ impl ResetControl {
             state: "running".into(),
             run_id: Some(run_id),
             message: Some("Pausing generation and clearing generated content".into()),
+            turbo_enabled: status.turbo_enabled,
+            mode: mode.into(),
+            turbo_model_id,
         };
         self.save(&next).await?;
         *status = next.clone();

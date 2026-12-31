@@ -235,6 +235,10 @@ async fn library_reset_requires_explicit_confirmation_and_resumes_once() {
     let router = voxloom_server::api::router(app.state.clone(), &app.config.server);
     let (_, status) = call(&router, "GET", "/api/v1/library/reset", None).await;
     assert_eq!(status["state"], "idle");
+    assert_eq!(status["turbo_enabled"], false);
+    assert!(!counter.exists());
+    let (code, _) = call(&router, "POST", "/api/v1/library/reset", Some(json!({"confirmation":"RESET TURBO","turbo":true}))).await;
+    assert_eq!(code, StatusCode::CONFLICT);
     assert!(!counter.exists());
     let (code, _) = call(
         &router,

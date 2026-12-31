@@ -38,7 +38,7 @@ pub mod reset;
         jobs::list_jobs, jobs::get_job, jobs::cancel_job, jobs::retry_job, jobs::regenerate_job,
         profiles::list_profiles, profiles::get_profile, profiles::put_profile,
         media::list_media, linkding::add_bookmark,
-        reset::status, reset::start,
+        reset::status, reset::start, reset::estimate,
         imports::list, imports::retry,
         pastes::list, pastes::submit, pastes::retry,
         pipeline::book, pipeline::step, pipeline::paste_step,
@@ -51,7 +51,7 @@ pub mod reset;
         jobs::JobDto, jobs::FailureDto,
         profiles::ProfileDto, profiles::SpeakerDto,
         media::MediaDto, linkding::BookmarkRequest, linkding::BookmarkResponse,
-        crate::reset::ResetStatus, reset::ResetRequest,
+        crate::reset::ResetStatus, reset::ResetRequest, crate::turbo::Estimate,
         imports::ImportRow, imports::Imports, imports::ImportAction,
         pastes::PasteRequest, crate::pastes::Outputs,
     )),
@@ -170,6 +170,7 @@ pub fn router(state: AppState, cfg: &crate::config::ServerConfig) -> Router {
         .route("/jobs/{id}/pipeline/{step}", get(pipeline::step))
         .route("/media", get(media::list_media))
         .route("/library/reset", get(reset::status).post(reset::start))
+        .route("/library/turbo/estimate", get(reset::estimate))
         .route("/metrics", get(health::metrics))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
