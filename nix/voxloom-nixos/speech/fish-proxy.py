@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import wave
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -20,7 +21,6 @@ PORT = int(os.environ.get("FISH_PORT", "8890"))
 GPU_PORT = PORT + 1
 CPU_PORT = PORT + 2
 GPU_MIN_FREE_MIB = int(os.environ.get("FISH_GPU_MIN_FREE_MIB", "8192"))
-GPU_WARM_FREE_MIB = 4096
 GPU_WAIT_SECONDS = 75
 GPU_ONLY = os.environ.get("FISH_GPU_ONLY") == "1"
 GPU_IDLE_SECONDS = 60
@@ -54,7 +54,9 @@ def available_gpu_memory():
 
 
 def gpu_available(deadline=None):
-    if not GPU_ONLY and last_gpu_use and time.monotonic() - last_gpu_use < GPU_IDLE_SECONDS - 5:
+    # A successful request means the loaded model already fits. The GPU lease
+    # prevents concurrent Ollama allocations and render_gpu handles OOM recovery.
+    if last_gpu_use and time.monotonic() - last_gpu_use < GPU_IDLE_SECONDS - 5:
         return True
     if deadline is None:
         deadline = time.monotonic() + (INFERENCE_TIMEOUT_SECONDS if GPU_ONLY else GPU_WAIT_SECONDS)
@@ -62,9 +64,7 @@ def gpu_available(deadline=None):
         free = available_gpu_memory()
         if free is None and not GPU_ONLY:
             return False
-        warm = GPU_ONLY and last_gpu_use and time.monotonic() - last_gpu_use < GPU_IDLE_SECONDS - 5
-        minimum = GPU_WARM_FREE_MIB if warm else GPU_MIN_FREE_MIB
-        if free is not None and free >= minimum:
+        if free is not None and free >= GPU_MIN_FREE_MIB:
             return True
         if time.monotonic() >= deadline:
             return False
@@ -208,17 +208,19 @@ def render(body):
         return upstream(CPU_PORT, "POST", "/v1/audio/speech", body)
 
 
-def turbo_enabled():
+def turbo_enabled(job):
     try:
-        state = json.loads(Path(os.environ['VOXLOOM_RESET_STATUS']).read_text())
-        return state.get('state') == 'completed' and state.get('mode') == 'turbo'
-    except (OSError, KeyError, ValueError):
+        if str(uuid.UUID(job)) != job:
+            return False
+        state = json.loads((Path(os.environ['VOXLOOM_WORK_ROOT']) / job / 'generation-mode.json').read_text())
+        return state.get('mode') == 'turbo' and bool(state.get('turbo_model_id'))
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
         return False
 
 
-def cloud_turn(text, voice):
+def cloud_turn(text, voice, job):
     """Use one synthetic reference per turn; Fish cannot combine cloned references."""
-    if not turbo_enabled():
+    if not turbo_enabled(job):
         raise ValueError('Turbo Mode is no longer active')
     reference = Path(os.environ['FISH_VOICES']) / (voice + '.wav')
     key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'openrouter-key').read_text().strip()
@@ -240,8 +242,8 @@ def cloud_turn(text, voice):
     return output.getvalue()
 
 
-def render_cloud(text, voice, voices):
-    if not turbo_enabled():
+def render_cloud(text, voice, voices, job):
+    if not turbo_enabled(job):
         return 409, 'application/json', b'{"error":"Turbo Mode is not active"}'
     if voices:
         parts = re.split(r'<\|speaker:(\d+)\|>', text)
@@ -252,7 +254,7 @@ def render_cloud(text, voice, voices):
         return 400, 'application/json', b'{"error":"No speech turns"}'
     try:
         with ThreadPoolExecutor(max_workers=4) as executor:
-            audio = list(executor.map(lambda turn: cloud_turn(*turn), turns))
+            audio = list(executor.map(lambda turn: cloud_turn(*turn, job), turns))
         return join_wav(audio)
     except HTTPError as error:
         return error.code, 'application/json', json.dumps({'error': f'OpenRouter Fish returned HTTP {error.code}'}).encode()
@@ -321,7 +323,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.error(400, "Speaker tags must reference the configured voice list")
                 return
         if turbo:
-            status, content_type, audio = render_cloud(text, voice, voices)
+            status, content_type, audio = render_cloud(text, voice, voices, body.get('voxloom_job'))
         else:
             body = {
                 "model": "fish_audio_s2_pro",

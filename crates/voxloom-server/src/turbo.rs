@@ -1,11 +1,11 @@
 //! Read-only estimate of cloud generation costs from actual cleaned source text.
 use crate::{pastes::Outputs, state::AppState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio::sync::Mutex;
-use voxloom_core::domain::workflow::JobKind;
+use voxloom_core::domain::{catalogue::Book, workflow::JobKind};
 
-#[derive(Clone, Default, Serialize, utoipa::ToSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Estimate {
     pub state: String,
     pub books: usize,
@@ -20,9 +20,20 @@ pub struct Estimate {
     pub input_per_million_tokens: f64,
     pub output_per_million_tokens: f64,
     pub message: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub measured_at: Option<String>,
 }
 
 impl Estimate {
+    pub fn comparison(&self, input: f64, output: f64) -> (f64,f64) {
+        let mut estimate = self.clone();
+        estimate.input_per_million_tokens = input;
+        estimate.output_per_million_tokens = output;
+        estimate.update_cost();
+        (estimate.low_usd,estimate.high_usd)
+    }
     fn update_cost(&mut self) {
         let input = self.input_per_million_tokens / 1e6;
         let output = self.output_per_million_tokens / 1e6;
@@ -41,18 +52,60 @@ impl Estimate {
     }
 }
 
+async fn measure_book(app: &AppState, book: &Book, scratch: &Path) -> Result<u64, String> {
+    if let Some(bytes) = app.store.content_size(book).await.map_err(|e| e.to_string())? {
+        return Ok(bytes);
+    }
+    let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
+    let bytes = library.estimate_book_bytes(book, &scratch.join(book.id.to_string())).await.map_err(|e| e.message)?;
+    app.store.record_content_size(book, bytes).await.map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+/// Measure without inference so the worker can claim the smallest source first.
+pub async fn measure_queue(app: &AppState, progress: Option<&Path>) -> Result<(), String> {
+    if app.notebook_library.is_none() { return Ok(()); }
+    let scratch = app.work_dir.join("queue-size");
+    for offset in (0..).step_by(500) {
+        let books = app.books.list(500, offset).await.map_err(|e| e.to_string())?;
+        for (index, book) in books.iter().enumerate() {
+            if let Some(path) = progress {
+                let _ = tokio::fs::write(path, format!("Measuring source {}: {}", offset as usize + index + 1, book.title.as_str())).await;
+            }
+            if let Err(error) = measure_book(app, book, &scratch).await {
+                tracing::warn!(title=%book.title.as_str(), %error, "Source size unavailable; queue after measured sources");
+            }
+        }
+        if books.len() < 500 { break; }
+    }
+    Ok(())
+}
+
 pub async fn calculate(
     app: &AppState,
     scratch: &Path,
     status: &Mutex<Estimate>,
+    model: &str,
+    previous: Estimate,
 ) -> Result<(), String> {
     let library = app
         .notebook_library
         .as_ref()
         .ok_or("Notebook library is unavailable")?;
-    let (input, output, speech) = library.turbo_rates().await.map_err(|e| e.message)?;
+    let (input, output, speech) = library.turbo_rates(model).await.map_err(|e| e.message)?;
+    if previous.state == "completed" && previous.model != model {
+        let mut estimate = previous;
+        estimate.model = model.into();
+        estimate.input_per_million_tokens = input*1e6;
+        estimate.output_per_million_tokens = output*1e6;
+        estimate.speech_per_million_bytes = speech*1e6;
+        estimate.update_cost();
+        *status.lock().await = estimate;
+        return Ok(());
+    }
     let mut estimate = Estimate {
         state: "running".into(),
+        model: model.into(),
         speech_per_million_bytes: speech * 1e6,
         input_per_million_tokens: input * 1e6,
         output_per_million_tokens: output * 1e6,
@@ -92,6 +145,8 @@ pub async fn calculate(
     }
     *status.lock().await = estimate.clone();
     for book in books {
+        estimate.message = Some(format!("Measuring {}",book.title.as_str()));
+        *status.lock().await = estimate.clone();
         let paste = pastes.iter().find(|paste| paste.book_id == Some(book.id));
         let (audio, podcast, research) = match paste.map(|p| &p.outputs) {
             Some(Outputs::Both) => (true, true, true),
@@ -108,9 +163,7 @@ pub async fn calculate(
         if podcast {
             estimate.podcasts += 1;
         }
-        match library
-            .estimate_book_bytes(&book, &scratch.join(book.id.to_string()))
-            .await
+        match measure_book(app, &book, scratch).await
         {
             Ok(bytes) => {
                 estimate.measured += 1;
@@ -127,6 +180,8 @@ pub async fn calculate(
         *status.lock().await = estimate.clone();
     }
     estimate.state = "completed".into();
+    estimate.message = None;
+    estimate.measured_at = Some(chrono::Utc::now().to_rfc3339());
     estimate.update_cost();
     *status.lock().await = estimate;
     Ok(())

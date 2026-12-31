@@ -28,8 +28,24 @@ pub async fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let router = api::router(app.state.clone(), &app.config.server);
 
     let (stop_tx, stop_rx) = watch::channel(false);
-    let worker_stop = stop_rx.clone();
-    let worker = tokio::spawn(app.worker.run(worker_stop));
+    let mut worker_stop = stop_rx.clone();
+    let queue_state = app.state.clone();
+    let worker = tokio::spawn(async move {
+        if !queue_state.reset.paused() {
+            let guard = queue_state.reset.gate.read().await;
+            if !queue_state.reset.paused() {
+                let result = tokio::select! {
+                    result = crate::turbo::measure_queue(&queue_state, None) => Some(result),
+                    _ = worker_stop.changed() => None,
+                };
+                if let Some(Err(error)) = result {
+                    tracing::warn!(%error, "Could not measure queue");
+                }
+            }
+            drop(guard);
+        }
+        app.worker.run(worker_stop).await;
+    });
     app.state.reset.resume(app.state.clone()).await;
 
     let sync_every = app.config.worker.sync_interval_secs;

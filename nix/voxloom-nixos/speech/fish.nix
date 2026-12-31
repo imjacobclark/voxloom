@@ -258,7 +258,7 @@ in
         OLLAMA_BACKEND_PORT = toString fish.ollamaQueue.backendPort;
       } // lib.optionalAttrs (cfg.credentials ? openrouter-key) {
         FISH_TURBO_PORT = toString fish.turboPort;
-        VOXLOOM_RESET_STATUS = "/var/lib/${cfg.stateDirectoryName}/reset-status.json";
+        VOXLOOM_WORK_ROOT = cfg.settings.storage.work_dir or "/var/lib/${cfg.stateDirectoryName}/work";
       };
       serviceConfig = {
         User = cfg.user;

@@ -366,7 +366,11 @@ impl MediaGenerator for CommandGenerator {
             ("title", ctx.book.title.as_str().to_owned()),
         ];
         let vars_ref: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let out = run(&self.spec, &vars_ref, &dir).await?;
+        let mut spec = self.spec.clone();
+        if ctx.checkpoint.get("turbo_model_id").is_some() {
+            spec.env.insert("VOXLOOM_FISH_MODEL".into(), "fish-audio/s2-pro".into());
+        }
+        let out = run(&spec, &vars_ref, &dir).await?;
         if !out.status_ok {
             // Failure of the tool itself is usually deterministic for a given input, but GPU OOM
             // and the like are transient; allow the retry budget to decide.

@@ -54,6 +54,7 @@ pub struct NotebookLibrary {
     links_root: PathBuf,
     http: Client,
     web_research_command: Option<PathBuf>,
+    linkding_directory: Option<PathBuf>,
     /// Serialize source embedding with media synthesis on shared GPU hardware.
     gate: Mutex<()>,
 }
@@ -98,6 +99,10 @@ fn error(message: impl Into<String>) -> StageError {
     StageError::retryable(message)
 }
 
+async fn read_json(path: &Path) -> Value {
+    match tokio::fs::read(path).await { Ok(raw) => serde_json::from_slice(&raw).unwrap_or(Value::Null), Err(_) => Value::Null }
+}
+
 fn identity(book: &Book) -> String {
     format!(
         "Voxloom ebook {}:{}",
@@ -111,34 +116,100 @@ fn fingerprint(book: &Book) -> String {
 }
 
 impl NotebookLibrary {
-    pub async fn turbo_model(&self) -> Option<String> {
-        let state = self.links_root.parent()?.join("reset-status.json");
-        let value: Value = serde_json::from_slice(&tokio::fs::read(state).await.ok()?).ok()?;
-        if value["state"] == "completed" && value["mode"] == "turbo" {
-            value["turbo_model_id"].as_str().map(str::to_owned)
-        } else {
-            None
-        }
+    async fn turbo_model(&self, job: JobId) -> Option<String> {
+        let value = read_json(&self.work_root.join(job.to_string()).join("generation-mode.json")).await;
+        value["turbo_model_id"].as_str().map(str::to_owned)
     }
 
-    pub async fn ensure_turbo_model(&self) -> Result<String, StageError> {
+    async fn explicit_turbo(&self, book: &Book, epoch: &str) -> bool {
+        if let Some(root) = self.links_root.parent() {
+            if let Ok(mut entries) = tokio::fs::read_dir(root.join("pastes")).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    if entry.path().extension().and_then(|s|s.to_str()) != Some("json") { continue; }
+                    let paste = read_json(&entry.path()).await;
+                    if paste["book_id"] == book.id.to_string() && paste["turbo_epoch"] == epoch { return true; }
+                }
+            }
+        }
+        if let Some(directory) = &self.linkding_directory {
+            let imports = read_json(&directory.join("bookorbit-imports.json")).await;
+            let mut bookmark = imports.as_array().and_then(|items|items.iter().find(|item| {
+                item["library_id"].as_u64().zip(item["book_id"].as_u64()).is_some_and(|(library,id)|format!("{library}:{id}")==book.external_id.as_str())
+            })).and_then(|item|item["id"].as_u64());
+            if bookmark.is_none() {
+                let statuses = read_json(&directory.join("import-status.json")).await;
+                if let Some((_, id)) = book.external_id.as_str().split_once(':') {
+                    if let Ok(id) = id.parse::<u64>() {
+                        bookmark = statuses.as_object().and_then(|items| items.iter().find(|(_, status)| status["pending_book_id"].as_u64() == Some(id))).and_then(|(key, _)| key.parse().ok());
+                    }
+                }
+            }
+            if let Some(id) = bookmark {
+                if let Some(root) = self.links_root.parent() {
+                    let selection = read_json(&root.join("turbo-intake").join(format!("linkding-{id}.json"))).await;
+                    return selection["epoch"] == epoch;
+                }
+            }
+        }
+        false
+    }
+
+    async fn assign_mode(&self, ctx: &mut StageContext<'_>) -> Result<(), StageError> {
+        let path = self.work_root.join(ctx.job.id.to_string()).join("generation-mode.json");
+        let existing = read_json(&path).await;
+        let selected = if existing["mode"].is_string() {
+            existing
+        } else if let Some(model) = ctx.checkpoint.get("turbo_model_id") {
+            json!({"mode":"turbo","turbo_model_id":model})
+        } else if ctx.checkpoint.get("generation_mode") == Some("local") {
+            json!({"mode":"local"})
+        } else {
+            let settings = read_json(&self.links_root.parent().ok_or_else(||error("Missing state directory"))?.join("reset-status.json")).await;
+            let turbo = settings["mode"]=="turbo" || self.explicit_turbo(ctx.book, settings["turbo_epoch"].as_str().unwrap_or("initial")).await;
+            if turbo {
+                let model = settings["turbo_model_id"].as_str().ok_or_else(||error("Select an OpenRouter model in Turbo settings"))?;
+                json!({"mode":"turbo","turbo_model_id":model,"model":settings["turbo_model_name"]})
+            } else { json!({"mode":"local"}) }
+        };
+        let partial = path.with_extension("partial");
+        tokio::fs::write(&partial, serde_json::to_vec(&selected).map_err(|e|error(e.to_string()))?).await.map_err(|e|error(e.to_string()))?;
+        tokio::fs::rename(partial,path).await.map_err(|e|error(e.to_string()))?;
+        ctx.checkpoint.set("generation_mode",selected["mode"].as_str().unwrap_or("local"));
+        if let Some(model) = selected["turbo_model_id"].as_str() { ctx.checkpoint.set("turbo_model_id",model); }
+        Ok(())
+    }
+
+    pub async fn ensure_turbo_model(&self, name: &str) -> Result<String, StageError> {
         let models: Vec<Value> = self.send(self.request(Method::GET, "/api/models")).await?;
-        if let Some(model) = models.iter().find(|m| m["provider"] == "openrouter" && m["name"] == "qwen/qwen4-35b-a3b" && m["type"] == "language") {
+        if let Some(model) = models.iter().find(|m| m["provider"] == "openrouter" && m["name"] == name && m["type"] == "language") {
             return model["id"].as_str().map(str::to_owned).ok_or_else(|| error("Turbo model has no identifier"));
         }
         let credential = models.iter().find(|m| m["provider"] == "openrouter" && m["credential"].is_string())
             .and_then(|m| m["credential"].as_str()).ok_or_else(|| error("OpenNotebook has no OpenRouter credential"))?;
-        let model: Value = self.send(self.request(Method::POST, "/api/models").json(&json!({"name":"qwen/qwen4-35b-a3b", "provider":"openrouter", "type":"language", "credential":credential}))).await?;
+        let model: Value = self.send(self.request(Method::POST, "/api/models").json(&json!({"name":name, "provider":"openrouter", "type":"language", "credential":credential}))).await?;
         model["id"].as_str().map(str::to_owned).ok_or_else(|| error("Turbo model has no identifier"))
     }
 
-    pub async fn turbo_rates(&self) -> Result<(f64, f64, f64), StageError> {
+    pub async fn turbo_models(&self) -> Result<Vec<Value>, StageError> {
+        let prices: Value = self.http.get("https://openrouter.ai/api/v1/models").timeout(Duration::from_secs(15)).send().await.map_err(|_| error("OpenRouter catalogue unavailable"))?.error_for_status().map_err(|_| error("OpenRouter catalogue unavailable"))?.json().await.map_err(|_| error("Invalid OpenRouter catalogue"))?;
+        let models = prices["data"].as_array().ok_or_else(|| error("Invalid OpenRouter catalogue"))?;
+        Ok(models.iter().filter_map(|model| {
+            if model["id"].as_str()?.ends_with(":batch") || model["context_length"].as_u64().unwrap_or(0) < 32768 { return None; }
+            if !model["architecture"]["output_modalities"].as_array()?.iter().any(|v| v == "text") || !model["architecture"]["input_modalities"].as_array()?.iter().any(|v|v=="text") { return None; }
+            let input = model["pricing"]["prompt"].as_str()?.parse::<f64>().ok()?;
+            let output = model["pricing"]["completion"].as_str()?.parse::<f64>().ok()?;
+            if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 { return None; }
+            Some(json!({"id":model["id"],"name":model["name"],"input_per_million":input*1e6,"output_per_million":output*1e6,"context_length":model["context_length"]}))
+        }).collect())
+    }
+
+    pub async fn turbo_rates(&self, name: &str) -> Result<(f64, f64, f64), StageError> {
         let prices: Value = self.http.get("https://openrouter.ai/api/v1/models").timeout(Duration::from_secs(15)).send().await.map_err(|_| error("OpenRouter pricing unavailable"))?.error_for_status().map_err(|_| error("OpenRouter pricing unavailable"))?.json().await.map_err(|_| error("Invalid OpenRouter pricing"))?;
         let speech: Value = self.http.get("https://openrouter.ai/api/v1/models?output_modalities=speech").timeout(Duration::from_secs(15)).send().await.map_err(|_| error("OpenRouter speech pricing unavailable"))?.error_for_status().map_err(|_| error("OpenRouter speech pricing unavailable"))?.json().await.map_err(|_| error("Invalid OpenRouter speech pricing"))?;
         let rate = |models: &Value, model: &str, field: &str| -> Result<f64, StageError> {
             models["data"].as_array().and_then(|models| models.iter().find(|m| m["id"] == model)).and_then(|m| m["pricing"][field].as_str()).and_then(|p| p.parse::<f64>().ok()).filter(|p| p.is_finite() && *p >= 0.0).ok_or_else(|| error("Requested OpenRouter model pricing is unavailable"))
         };
-        Ok((rate(&prices,"qwen/qwen4-35b-a3b","prompt")?, rate(&prices,"qwen/qwen4-35b-a3b","completion")?, rate(&speech,"fish-audio/s2-pro","prompt")?))
+        Ok((rate(&prices,name,"prompt")?, rate(&prices,name,"completion")?, rate(&speech,"fish-audio/s2-pro","prompt")?))
     }
 
     pub async fn verify_turbo_key(&self, key: &Secret) -> Result<(), StageError> {
@@ -178,12 +249,18 @@ impl NotebookLibrary {
             links_root,
             http: client(Duration::from_secs(3600))?,
             web_research_command: None,
+            linkding_directory: None,
             gate: Mutex::new(()),
         })
     }
 
     pub fn with_web_research(mut self, command: Option<PathBuf>) -> Self {
         self.web_research_command = command;
+        self
+    }
+
+    pub fn with_linkding_directory(mut self, directory: Option<PathBuf>) -> Self {
+        self.linkding_directory = directory;
         self
     }
 
@@ -403,7 +480,7 @@ impl NotebookLibrary {
             // groups before it reaches the native episode's outline model.
             while evidence.len() > 1 && evidence.iter().map(String::len).sum::<usize>() > 12000 {
                 let mut reduced = Vec::new();
-                for group in evidence.chunks(4) {
+                for group in evidence.chunks(2) {
                     let stage = format!("Chapter {} of {} · synthesize research", index + 1, chapters.len());
                     let _ = tokio::fs::write(progress, &stage).await;
                     reduced.push(
@@ -437,7 +514,7 @@ impl NotebookLibrary {
     }
 
     async fn transform(&self, cache: &Path, id: &str, text: &str, job: JobId, stage: &str) -> Result<String, StageError> {
-        let model = self.turbo_model().await;
+        let model = self.turbo_model(job).await;
         let cache_key = match &model { Some(model) => format!("{id}\0{model}\0{text}"), None => format!("{id}\0{text}") };
         let digest = hex::encode(Sha256::digest(cache_key.as_bytes()));
         let path = cache.join(format!("{digest}.txt"));
@@ -446,13 +523,23 @@ impl NotebookLibrary {
                 return Ok(saved);
             }
         }
-        let result: Value = self
-            .send(
+        let mut attempts = 0;
+        let result: Value = loop {
+            let result = self.send(
                 self.request(Method::POST, "/api/transformations/execute")
                     .timeout(Duration::from_secs(1200))
                     .json(&json!({"transformation_id": id, "model_id":model, "input_text": text, "voxloom_trace_job": job.to_string(), "voxloom_trace_stage":stage})),
-            )
-            .await?;
+            ).await;
+            match result {
+                Ok(value) => break value,
+                Err(error) if model.is_none() && attempts < 2 &&
+                    ["HTTP 502", "HTTP 503", "HTTP 504"].iter().any(|code| error.message.contains(code)) => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_secs(attempts * 3)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let output = result["output"]
             .as_str()
             .filter(|s| !s.trim().is_empty())
@@ -669,7 +756,7 @@ impl NotebookLibrary {
         let models: Vec<Value> = self.send(self.request(Method::GET, "/api/models")).await?;
         let defaults: Value = self.send(self.request(Method::GET, "/api/models/defaults")).await?;
         let mut local = models.iter().filter(|m| m["provider"] == "ollama" && m["type"] == "language");
-        let model = match self.turbo_model().await {
+        let model = match self.turbo_model(job).await {
             Some(model) => model,
             None => local.clone().find(|m| m["id"] == defaults["default_transformation_model"]).or_else(||local.next())
                 .and_then(|m| m["id"].as_str()).ok_or_else(|| error("No local research topic model configured"))?.to_owned(),
@@ -1022,9 +1109,7 @@ impl LinkedGenerator {
             .checkpoint
             .get("text")
             .map(|path| self.work_root.join(ctx.job.id.to_string()).join(path));
-        if let Some(model) = self.library.turbo_model().await {
-            ctx.checkpoint.set("turbo_model_id", model);
-        }
+        self.library.assign_mode(ctx).await?;
         let embedding_model = self.library.embedding_model().await;
         let trace = crate::pipeline::Step::start(&self.work_root, ctx.job.id, "Searchable notebook source", embedding_model.as_deref(), json!({"title":ctx.book.title.as_str(),"external_id":ctx.book.external_id.as_str()}));
         let mut link = match self.library.ensure(ctx.book, text.as_deref()).await { Ok(link) => { trace.finish(json!({"notebook_id":link.notebook_id,"source_id":link.source_id,"notebook_url":link.notebook_url})); link }, Err(e) => { trace.fail(&e.message); return Err(e); } };

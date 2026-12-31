@@ -22,11 +22,17 @@ pub struct ResetStatus {
     pub mode: String,
     #[serde(default)]
     pub turbo_model_id: Option<String>,
+    #[serde(default = "default_turbo_model")]
+    pub turbo_model_name: String,
+    #[serde(default = "initial_turbo_epoch")]
+    pub turbo_epoch: String,
 }
 
 fn local_mode() -> String {
     "local".into()
 }
+fn default_turbo_model() -> String { "qwen/qwen4-35b-a3b".into() }
+fn initial_turbo_epoch() -> String { "initial".into() }
 
 pub struct ResetControl {
     pub gate: Arc<RwLock<()>>,
@@ -115,6 +121,8 @@ impl ResetControl {
                 turbo_enabled: false,
                 mode: local_mode(),
                 turbo_model_id: None,
+                turbo_model_name: default_turbo_model(),
+                turbo_epoch: initial_turbo_epoch(),
             },
             Err(e) => return Err(e.to_string()),
         };
@@ -122,6 +130,7 @@ impl ResetControl {
         status.turbo_enabled = status.enabled && turbo_key.is_some();
         let (pause, _) = watch::channel(matches!(status.state.as_str(), "running" | "failed"));
         let (maintenance, _) = watch::channel(false);
+        let estimate = tokio::fs::read(path.with_file_name("turbo-estimate.json")).await.ok().and_then(|raw|serde_json::from_slice(&raw).ok()).unwrap_or_default();
         Ok(Arc::new(Self {
             gate: Arc::new(RwLock::new(())),
             pause,
@@ -131,7 +140,7 @@ impl ResetControl {
             command,
             input,
             turbo_key,
-            estimate: Mutex::new(crate::turbo::Estimate::default()),
+            estimate: Mutex::new(estimate),
         }))
     }
 
@@ -309,25 +318,71 @@ impl ResetControl {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn configure_turbo(&self, app: &AppState, model: Option<String>, local: bool) -> Result<ResetStatus, String> {
+        let mut status = self.status.lock().await;
+        if !status.turbo_enabled || matches!(status.state.as_str(), "running" | "failed") { return Err("Turbo settings are unavailable during a reset".into()); }
+        let mut next = status.clone();
+        if let Some(name) = model {
+            let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
+            let models = library.turbo_models().await.map_err(|e|e.message)?;
+            if !models.iter().any(|candidate|candidate["id"]==name) { return Err("Select a text model from the OpenRouter catalogue".into()); }
+            library.verify_turbo_key(self.turbo_key.as_ref().ok_or("Turbo key unavailable")?).await.map_err(|e|e.message)?;
+            next.turbo_model_id = Some(library.ensure_turbo_model(&name).await.map_err(|e|e.message)?);
+            next.turbo_model_name = name;
+        }
+        if local { next.mode = local_mode(); next.turbo_epoch = uuid::Uuid::new_v4().to_string(); }
+        self.save(&next).await?;
+        *status = next.clone();
+        Ok(next)
+    }
+
+    pub async fn ensure_intake_turbo(&self, app: &AppState) -> Result<String, String> {
+        let status = self.status().await;
+        if !status.turbo_enabled { return Err("Turbo Mode is unavailable".into()); }
+        if status.turbo_model_id.is_none() {
+            return Ok(self.configure_turbo(app,Some(status.turbo_model_name),false).await?.turbo_epoch);
+        }
+        Ok(status.turbo_epoch)
+    }
+
+    pub async fn record_bookmark_turbo(&self, bookmark: u64, epoch: &str) -> Result<(), String> {
+        let directory = self.path.with_file_name("turbo-intake");
+        tokio::fs::create_dir_all(&directory).await.map_err(|e|e.to_string())?;
+        let path = directory.join(format!("linkding-{bookmark}.json"));
+        let partial = directory.join(format!("linkding-{bookmark}-{}.partial",uuid::Uuid::new_v4()));
+        tokio::fs::write(&partial,serde_json::to_vec(&json!({"epoch":epoch})).map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?;
+        tokio::fs::rename(partial,path).await.map_err(|e|e.to_string())
+    }
+
     pub async fn estimate(
         self: &Arc<Self>,
         app: AppState,
         calculate: bool,
     ) -> crate::turbo::Estimate {
+        let model = self.status().await.turbo_model_name;
         let mut estimate = self.estimate.lock().await;
         if calculate && estimate.state != "running" && self.turbo_key.is_some() {
+            let previous = estimate.clone();
             *estimate = crate::turbo::Estimate {
                 state: "running".into(),
+                model: model.clone(),
                 ..Default::default()
             };
             let control = self.clone();
             let scratch = self.path.with_file_name("turbo-estimate");
             tokio::spawn(async move {
-                if let Err(error) = crate::turbo::calculate(&app, &scratch, &control.estimate).await
+                if let Err(error) = crate::turbo::calculate(&app, &scratch, &control.estimate, &model, previous).await
                 {
                     let mut estimate = control.estimate.lock().await;
                     estimate.state = "failed".into();
                     estimate.message = Some(error);
+                } else {
+                    let estimate = control.estimate.lock().await;
+                    if let Ok(raw) = serde_json::to_vec(&*estimate) {
+                        let path = control.path.with_file_name("turbo-estimate.json");
+                        let partial = path.with_extension("partial");
+                        if tokio::fs::write(&partial,raw).await.is_ok() { let _ = tokio::fs::rename(partial,path).await; }
+                    }
                 }
             });
         }
@@ -359,13 +414,15 @@ impl ResetControl {
                 .notebook_library
                 .as_ref()
                 .ok_or("Notebook library is unavailable")?;
-            if status.state != "failed" && self.estimate.lock().await.state != "completed" {
+            let estimate = self.estimate.lock().await;
+            if status.state != "failed" && (estimate.state != "completed" || estimate.model != status.turbo_model_name) {
                 return Err("Calculate the library estimate before starting Turbo Mode".into());
             }
+            drop(estimate);
             library.verify_turbo_key(key).await.map_err(|e| e.message)?;
-            Some(library.ensure_turbo_model().await.map_err(|e| e.message)?)
+            Some(library.ensure_turbo_model(&status.turbo_model_name).await.map_err(|e| e.message)?)
         } else {
-            None
+            status.turbo_model_id.clone()
         };
         let run_id = if status.state == "failed" {
             status.run_id.clone().ok_or("Missing reset identifier")?
@@ -380,6 +437,8 @@ impl ResetControl {
             turbo_enabled: status.turbo_enabled,
             mode: mode.into(),
             turbo_model_id,
+            turbo_model_name: status.turbo_model_name.clone(),
+            turbo_epoch: if turbo { status.turbo_epoch.clone() } else { uuid::Uuid::new_v4().to_string() },
         };
         self.save(&next).await?;
         *status = next.clone();
@@ -425,6 +484,8 @@ impl ResetControl {
                     return Err(format!("Cleanup failed. {detail} Retry the reset to resume from its saved inventory."));
                 }
                 app.sync_and_enqueue().await.map_err(|e| e.to_string())?;
+                let progress = control.path.parent().zip(status.run_id.as_ref()).map(|(parent, run)| parent.join("resets").join(run).join("progress.txt"));
+                crate::turbo::measure_queue(&app, progress.as_deref()).await?;
                 Ok::<(), String>(())
             }
             .await;

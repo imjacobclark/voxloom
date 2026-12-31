@@ -1,5 +1,6 @@
 """Native podcast production extensions for the pinned Open Notebook release."""
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -69,7 +70,7 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
         raise InvalidInputError('Production requires configured base episode and speaker profiles')
     segments, direction = FORMATS[format_name]
     turbo_model = production.get('turbo_model_id')
-    name = f'voxloom_production_{format_name}_v3' + ('_turbo' if turbo_model else '')
+    name = f'voxloom_production_{format_name}_v3' + ('_turbo_' + hashlib.sha256(turbo_model.encode()).hexdigest()[:10] if turbo_model else '')
     profile = await EpisodeProfile.get_by_name(name)
     if not profile:
         profile = EpisodeProfile(name=name, description=f'Voxloom {format_name} production',

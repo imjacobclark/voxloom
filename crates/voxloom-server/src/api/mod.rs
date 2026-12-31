@@ -94,7 +94,7 @@ async fn require_auth(
             return Err(ApiError::unauthorized());
         }
     }
-    if req.method() != Method::GET && !req.uri().path().ends_with("/library/reset") {
+    if req.method() != Method::GET && !req.uri().path().ends_with("/library/reset") && !req.uri().path().ends_with("/library/turbo/settings") {
         let guard = state.reset.gate.try_read().map_err(|_| {
             ApiError::new(
                 axum::http::StatusCode::CONFLICT,
@@ -171,6 +171,8 @@ pub fn router(state: AppState, cfg: &crate::config::ServerConfig) -> Router {
         .route("/media", get(media::list_media))
         .route("/library/reset", get(reset::status).post(reset::start))
         .route("/library/turbo/estimate", get(reset::estimate))
+        .route("/library/turbo/models", get(reset::models))
+        .route("/library/turbo/settings", post(reset::settings))
         .route("/metrics", get(health::metrics))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 

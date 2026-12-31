@@ -88,6 +88,22 @@ async fn claim_respects_order_backoff_and_is_exclusive() {
 }
 
 #[tokio::test]
+async fn claim_prioritizes_measured_short_sources() {
+    let s = SqliteStore::open_in_memory().await.unwrap();
+    let (long, _) = s.upsert(&book("long")).await.unwrap();
+    let (short, _) = s.upsert(&book("short")).await.unwrap();
+    let (unknown, _) = s.upsert(&book("unknown")).await.unwrap();
+    s.record_content_size(&long, 10000).await.unwrap();
+    s.record_content_size(&short, 100).await.unwrap();
+    for b in [&long, &unknown, &short] {
+        s.insert_if_absent(&queued_job(b, b.external_id.as_str())).await.unwrap();
+    }
+    for b in [&short, &long, &unknown] {
+        assert_eq!(s.claim_next(Utc::now()).await.unwrap().unwrap().book_id, b.id);
+    }
+}
+
+#[tokio::test]
 async fn stale_save_conflicts_and_cancel_flag_survives_saves() {
     let s = SqliteStore::open_in_memory().await.unwrap();
     let (b, _) = s.upsert(&book("x")).await.unwrap();

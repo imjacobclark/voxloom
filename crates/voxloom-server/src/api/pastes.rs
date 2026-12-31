@@ -15,6 +15,8 @@ pub struct PasteRequest {
     author: Option<String>,
     #[serde(default)]
     outputs: Outputs,
+    #[serde(default)]
+    turbo: bool,
 }
 
 fn unavailable() -> ApiError {
@@ -82,7 +84,8 @@ pub async fn submit(
             "Title or author is invalid or too long",
         ));
     }
-    let item = pastes.submit(req.text, title, author, req.outputs).await?;
+    let turbo_epoch = if req.turbo { Some(s.reset.ensure_intake_turbo(&s).await.map_err(ApiError::bad_request)?) } else { None };
+    let item = pastes.submit(req.text, title, author, req.outputs, turbo_epoch).await?;
     Ok((StatusCode::ACCEPTED, Json(item.view())))
 }
 

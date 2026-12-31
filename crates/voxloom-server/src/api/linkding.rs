@@ -10,6 +10,8 @@ pub struct BookmarkRequest {
     pub url: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub turbo: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -57,6 +59,7 @@ pub async fn add_bookmark(
         .map(|tag| tag.trim().to_owned())
         .filter(|tag| !tag.is_empty())
         .collect();
+    let turbo_epoch = if request.turbo { Some(s.reset.ensure_intake_turbo(&s).await.map_err(ApiError::bad_request)?) } else { None };
     if tags.len() > 32
         || tags
             .iter()
@@ -70,6 +73,7 @@ pub async fn add_bookmark(
         .save(url.as_str(), tags)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "linkding_error", e.message))?;
+    if let Some(epoch) = turbo_epoch { s.reset.record_bookmark_turbo(saved.id,&epoch).await.map_err(|e|ApiError::new(StatusCode::INTERNAL_SERVER_ERROR,"turbo_intake",e))?; }
     Ok(Json(BookmarkResponse {
         id: saved.id,
         title: saved.title,

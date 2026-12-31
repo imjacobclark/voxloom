@@ -220,7 +220,8 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
                 config.storage.data_dir.join("notebook-links"),
             )
             .map_err(|e| BuildError::from(("notebook library", e)))?
-            .with_web_research(library.web_research_command.clone()),
+            .with_web_research(library.web_research_command.clone())
+            .with_linkding_directory(config.linkding.as_ref().map(|linkding| linkding.directory.clone())),
         ))
     } else {
         None

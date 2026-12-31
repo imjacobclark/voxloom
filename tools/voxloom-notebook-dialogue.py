@@ -179,6 +179,8 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
     voices = {speaker: STUDIO_VOICES.get(voice, voice) for speaker, voice in voices.items()}
     for index, (voice_ids, input_text, transition) in enumerate(batches(transcript, voices)):
         payload = {'model': model, 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
+        if turbo:
+            payload['voxloom_job'] = job_from_episode(episode_name)
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
         target = clips / f'{index:05}-{digest}.mp3'
         for attempt in range(3):

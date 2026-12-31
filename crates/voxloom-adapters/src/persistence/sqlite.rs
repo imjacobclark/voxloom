@@ -77,6 +77,23 @@ impl SqliteStore {
             .map_err(be)
     }
 
+    pub async fn content_size(&self, book: &Book) -> Result<Option<u64>, RepoError> {
+        let revision = book.content_hash.as_ref().map(ContentHash::as_str).or(book.file_ref.as_deref()).unwrap_or("");
+        let bytes: Option<i64> = sqlx::query_scalar("SELECT bytes FROM content_sizes WHERE source=? AND external_id=? AND revision=?")
+            .bind(book.source.as_str()).bind(book.external_id.as_str()).bind(revision)
+            .fetch_optional(&self.pool).await.map_err(be)?;
+        Ok(bytes.map(|n| n as u64))
+    }
+
+    pub async fn record_content_size(&self, book: &Book, bytes: u64) -> Result<(), RepoError> {
+        let revision = book.content_hash.as_ref().map(ContentHash::as_str).or(book.file_ref.as_deref()).unwrap_or("");
+        sqlx::query("INSERT INTO content_sizes(source, external_id, revision, bytes) VALUES (?,?,?,?)
+                    ON CONFLICT(source, external_id) DO UPDATE SET revision=excluded.revision, bytes=excluded.bytes")
+            .bind(book.source.as_str()).bind(book.external_id.as_str()).bind(revision).bind(bytes as i64)
+            .execute(&self.pool).await.map_err(be)?;
+        Ok(())
+    }
+
     pub async fn close(&self) {
         self.pool.close().await;
     }
@@ -99,7 +116,10 @@ async fn warn_if_sqlite_outdated(pool: &SqlitePool) {
 }
 
 /// Ordered, append-only schema migrations. Never edit an applied entry; add a new one.
-const MIGRATIONS: [(i64, &str); 1] = [(1, include_str!("../../migrations/0001_init.sql"))];
+const MIGRATIONS: [(i64, &str); 2] = [
+    (1, include_str!("../../migrations/0001_init.sql")),
+    (2, include_str!("../../migrations/0002_content_sizes.sql")),
+];
 
 async fn migrate(pool: &SqlitePool) -> Result<(), RepoError> {
     sqlx::query("CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)")
@@ -273,8 +293,11 @@ impl JobRepository for SqliteStore {
     async fn claim_next(&self, now: DateTime<Utc>) -> Result<Option<Job>, RepoError> {
         for _ in 0..8 {
             let row = sqlx::query(
-                "SELECT * FROM jobs WHERE state = 'queued' AND (not_before IS NULL OR not_before <= ?)
-                 ORDER BY created_at, id LIMIT 1",
+                "SELECT j.* FROM jobs j JOIN books b ON j.book_id=b.id
+                 LEFT JOIN content_sizes s ON s.source=b.source AND s.external_id=b.external_id
+                    AND s.revision=COALESCE(b.content_hash,b.file_ref,'')
+                 WHERE j.state='queued' AND (j.not_before IS NULL OR j.not_before <= ?)
+                 ORDER BY s.bytes IS NULL, s.bytes, j.created_at, j.id LIMIT 1",
             )
             .bind(ts(now))
             .fetch_optional(&self.pool)

@@ -53,6 +53,8 @@ def wait_for_fish(port):
 
 def bounded_request(body, context_limit):
     request = json.loads(body)
+    if 'qwen' in request.get('model', '').lower():
+        request['think'] = False
     options = request.get('options') or {}
     request['options'] = options
     requested = options.get('num_ctx')

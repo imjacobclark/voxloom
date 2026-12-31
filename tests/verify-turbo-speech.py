@@ -11,20 +11,33 @@ from types import SimpleNamespace
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 import wave
+import uuid
 
 path = Path(__file__).resolve().parents[1] / 'nix/voxloom-nixos/speech/fish-proxy.py'
 spec = importlib.util.spec_from_file_location('fish_proxy', path)
 fish = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fish)
 
+# The resident model has already allocated its weights. Reuse it under the
+# GPU lease even when free VRAM is below the cold-load threshold.
+fish.GPU_ONLY = True
+fish.last_gpu_use = fish.time.monotonic()
+fish.available_gpu_memory = lambda: 1300
+assert fish.gpu_available(fish.time.monotonic())
+fish.last_gpu_use = 0
+assert not fish.gpu_available(fish.time.monotonic())
+
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
+    job = str(uuid.uuid4())
+    (root/job).mkdir()
+    (root/job/'generation-mode.json').write_text(json.dumps({'mode':'turbo','turbo_model_id':'model:fixture'}))
     status = root / 'reset-status.json'
     status.write_text(json.dumps({'state':'completed','mode':'turbo'}))
     (root/'openrouter-key').write_text('fixture-key')
     for voice in ('studio_host_a','studio_host_b'):
         (root/(voice+'.wav')).write_bytes(voice.encode())
-    os.environ.update(VOXLOOM_RESET_STATUS=str(status), CREDENTIALS_DIRECTORY=directory,
+    os.environ.update(VOXLOOM_WORK_ROOT=str(root), CREDENTIALS_DIRECTORY=directory,
                       FISH_VOICES=directory, FISH_STUDIO_REFERENCE_TEXT='Synthetic reference', FFMPEG='fixture')
     requests = []
     def fake_open(request, timeout):
@@ -38,7 +51,7 @@ with tempfile.TemporaryDirectory() as directory:
         return io.BytesIO(b'fake mp3')
     fish.urlopen = fake_open
     fish.subprocess.run = lambda *args, **kwargs: SimpleNamespace(stdout=struct.pack('<hhh',1,2,3))
-    result = fish.render_cloud('<|speaker:0|>[excited] First.<|speaker:1|>Second.', 'studio_host_a',['studio_host_a','studio_host_b'])
+    result = fish.render_cloud('<|speaker:0|>[excited] First.<|speaker:1|>Second.', 'studio_host_a',['studio_host_a','studio_host_b'], job)
     assert result[0] == 200
     with wave.open(io.BytesIO(result[2]), 'rb') as audio:
         assert audio.getnframes() == 6 and audio.getframerate() == 24000
@@ -59,6 +72,6 @@ with tempfile.TemporaryDirectory() as directory:
         server.shutdown()
     assert len(requests) == 2
     status.write_text(json.dumps({'state':'completed','mode':'local'}))
-    assert fish.render_cloud('No charge','studio_host_a',None)[0] == 409
+    assert fish.render_cloud('No charge','studio_host_a',None,str(uuid.uuid4()))[0] == 409
     assert len(requests) == 2
     print('Verified private Turbo dispatch, distinct synthetic voices, WAV output and local-mode rejection without paid requests.')

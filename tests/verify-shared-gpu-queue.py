@@ -91,10 +91,12 @@ with TemporaryDirectory() as directory:
         request_thread.join(10)
         assert result[-1]['done'] is True
         assert calls[-1][1]['options']['num_ctx'] == 32768
+        assert calls[-1][1]['think'] is False
         assert chat(notebook, {'num_ctx': 4096})[-1]['done']
         assert calls[-1][1]['options']['num_ctx'] == 4096
         assert chat(public, {'num_ctx': 65536})[-1]['done']
         assert calls[-1][1]['options']['num_ctx'] == 65536
+        assert 'think' not in calls[-1][1]
 
         loaded = True
         count = len(calls)
