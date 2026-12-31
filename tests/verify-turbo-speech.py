@@ -73,5 +73,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert len(requests) == 2
     status.write_text(json.dumps({'state':'completed','mode':'local'}))
     assert fish.render_cloud('No charge','studio_host_a',None,str(uuid.uuid4()))[0] == 409
+    (root/job/'generation-mode.json').write_text(json.dumps({'mode':'hybrid','turbo_model_id':'model:fixture'}))
+    assert fish.render_cloud('Hybrid must use local speech','studio_host_a',None,job)[0] == 409
     assert len(requests) == 2
     print('Verified private Turbo dispatch, distinct synthetic voices, WAV output and local-mode rejection without paid requests.')

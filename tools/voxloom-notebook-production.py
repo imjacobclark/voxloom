@@ -70,7 +70,8 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
         raise InvalidInputError('Production requires configured base episode and speaker profiles')
     segments, direction = FORMATS[format_name]
     turbo_model = production.get('turbo_model_id')
-    name = f'voxloom_production_{format_name}_v3' + ('_turbo_' + hashlib.sha256(turbo_model.encode()).hexdigest()[:10] if turbo_model else '')
+    mode = production.get('generation_mode') or ('turbo' if turbo_model else 'local')
+    name = f'voxloom_production_{format_name}_v3' + (f'_{mode}_' + hashlib.sha256(turbo_model.encode()).hexdigest()[:10] if turbo_model else '')
     profile = await EpisodeProfile.get_by_name(name)
     if not profile:
         profile = EpisodeProfile(name=name, description=f'Voxloom {format_name} production',
@@ -82,10 +83,10 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
     if turbo_model:
         profile.outline_llm = turbo_model
         profile.transcript_llm = turbo_model
-        if 'VOXLOOM_TURBO_PRODUCTION' not in profile.default_briefing:
+        if mode == 'turbo' and 'VOXLOOM_TURBO_PRODUCTION' not in profile.default_briefing:
             profile.default_briefing += '\nVOXLOOM_TURBO_PRODUCTION'
         await profile.save()
-    provenance = {'production_version': 3, 'trace_job': production.get('trace_job'), 'turbo_model_id':turbo_model, 'notebook_id': str(notebook.id), 'source_ids': source_ids,
+    provenance = {'production_version': 3, 'trace_job': production.get('trace_job'), 'turbo_model_id':turbo_model, 'generation_mode':mode, 'notebook_id': str(notebook.id), 'source_ids': source_ids,
                   'research_note_ids': note_ids, 'external_source_ids': external_ids, 'external_sources': [{k: source[k] for k in ('source_id', 'title', 'url')} for source in external], 'format': format_name}
     return profile.name, speakers.name, context, provenance
 

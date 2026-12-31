@@ -13,9 +13,27 @@ pub struct Estimate {
     pub missing: usize,
     pub audiobook_bytes: u64,
     pub podcasts: usize,
+    #[serde(default)]
+    pub podcast_low_bytes: u64,
+    #[serde(default)]
+    pub podcast_high_bytes: u64,
+    #[serde(default)]
+    pub podcast_segments: u64,
+    #[serde(default)]
+    pub budget_version: u8,
     pub research_bytes: u64,
     pub low_usd: f64,
     pub high_usd: f64,
+    #[serde(default)]
+    pub language_low_usd: f64,
+    #[serde(default)]
+    pub language_high_usd: f64,
+    #[serde(default)]
+    pub audiobook_usd: f64,
+    #[serde(default)]
+    pub podcast_low_usd: f64,
+    #[serde(default)]
+    pub podcast_high_usd: f64,
     pub speech_per_million_bytes: f64,
     pub input_per_million_tokens: f64,
     pub output_per_million_tokens: f64,
@@ -27,39 +45,55 @@ pub struct Estimate {
 }
 
 impl Estimate {
-    pub fn comparison(&self, input: f64, output: f64) -> (f64,f64) {
+    fn add_podcast(&mut self, (minutes_low, minutes_high, segments): (u64, u64, u64)) {
+        self.podcasts += 1;
+        // Estimated UTF-8 bytes per spoken minute including performance cues.
+        self.podcast_low_bytes += minutes_low * 750;
+        self.podcast_high_bytes += minutes_high * 1050;
+        self.podcast_segments += segments;
+    }
+    pub fn comparison(&self, input: f64, output: f64) -> Self {
         let mut estimate = self.clone();
         estimate.input_per_million_tokens = input;
         estimate.output_per_million_tokens = output;
         estimate.update_cost();
-        (estimate.low_usd,estimate.high_usd)
+        estimate
     }
-    fn update_cost(&mut self) {
+    pub(crate) fn update_cost(&mut self) {
         let input = self.input_per_million_tokens / 1e6;
         let output = self.output_per_million_tokens / 1e6;
         let speech = self.speech_per_million_bytes / 1e6;
-        // A transcript includes a draft and review; reasoning and synthesis are
-        // variable. Narration normalization and quality retries can add bytes.
+        // Price measured audiobook bytes once. Podcast length and text-model
+        // reasoning vary, so show a range; successful speech repeated for quality
+        // or failed local publication can add charges beyond this estimate.
         let research_tokens = self.research_bytes as f64 / 3.5;
-        let podcasts = self.podcasts as f64;
+        let podcasts = if self.budget_version > 0 { self.podcast_segments as f64 / 8.0 } else { self.podcasts as f64 };
         let narration = self.audiobook_bytes as f64;
-        self.low_usd = (narration + podcasts * 18000.0) * speech
-            + (research_tokens * 1.3 + podcasts * 25000.0) * input
+        self.audiobook_usd = narration * speech;
+        self.podcast_low_usd = if self.budget_version > 0 { self.podcast_low_bytes as f64 } else { self.podcasts as f64 * 18000.0 } * speech;
+        self.podcast_high_usd = if self.budget_version > 0 { self.podcast_high_bytes as f64 } else { self.podcasts as f64 * 45000.0 } * speech;
+        self.language_low_usd = (research_tokens * 1.3 + podcasts * 25000.0) * input
             + (research_tokens * 0.12 + podcasts * 10000.0) * output;
-        self.high_usd = (narration * 1.35 + podcasts * 45000.0) * speech
-            + (research_tokens * 3.0 + podcasts * 100000.0) * input
+        self.language_high_usd = (research_tokens * 3.0 + podcasts * 100000.0) * input
             + (research_tokens * 0.5 + podcasts * 35000.0) * output;
+        self.low_usd = self.audiobook_usd + self.podcast_low_usd + self.language_low_usd;
+        self.high_usd = self.audiobook_usd + self.podcast_high_usd + self.language_high_usd;
     }
 }
 
-async fn measure_book(app: &AppState, book: &Book, scratch: &Path) -> Result<u64, String> {
-    if let Some(bytes) = app.store.content_size(book).await.map_err(|e| e.to_string())? {
-        return Ok(bytes);
+async fn measure_book(app: &AppState, book: &Book, scratch: &Path, need_chapters: bool) -> Result<(u64, Option<usize>), String> {
+    let cached = app.store.content_size(book).await.map_err(|e| e.to_string())?;
+    if let Some((bytes, chapters)) = cached {
+        if !need_chapters || chapters.is_some() { return Ok((bytes, chapters)); }
     }
     let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
-    let bytes = library.estimate_book_bytes(book, &scratch.join(book.id.to_string())).await.map_err(|e| e.message)?;
-    app.store.record_content_size(book, bytes).await.map_err(|e| e.to_string())?;
-    Ok(bytes)
+    match library.estimate_book_bytes(book, &scratch.join(book.id.to_string())).await {
+        Ok((bytes, chapters)) => {
+            app.store.record_content_size(book, bytes, chapters).await.map_err(|e| e.to_string())?;
+            Ok((bytes, Some(chapters)))
+        }
+        Err(error) => cached.ok_or(error.message),
+    }
 }
 
 /// Measure without inference so the worker can claim the smallest source first.
@@ -72,7 +106,7 @@ pub async fn measure_queue(app: &AppState, progress: Option<&Path>) -> Result<()
             if let Some(path) = progress {
                 let _ = tokio::fs::write(path, format!("Measuring source {}: {}", offset as usize + index + 1, book.title.as_str())).await;
             }
-            if let Err(error) = measure_book(app, book, &scratch).await {
+            if let Err(error) = measure_book(app, book, &scratch, false).await {
                 tracing::warn!(title=%book.title.as_str(), %error, "Source size unavailable; queue after measured sources");
             }
         }
@@ -86,29 +120,19 @@ pub async fn calculate(
     scratch: &Path,
     status: &Mutex<Estimate>,
     model: &str,
-    previous: Estimate,
 ) -> Result<(), String> {
     let library = app
         .notebook_library
         .as_ref()
         .ok_or("Notebook library is unavailable")?;
     let (input, output, speech) = library.turbo_rates(model).await.map_err(|e| e.message)?;
-    if previous.state == "completed" && previous.model != model {
-        let mut estimate = previous;
-        estimate.model = model.into();
-        estimate.input_per_million_tokens = input*1e6;
-        estimate.output_per_million_tokens = output*1e6;
-        estimate.speech_per_million_bytes = speech*1e6;
-        estimate.update_cost();
-        *status.lock().await = estimate;
-        return Ok(());
-    }
     let mut estimate = Estimate {
         state: "running".into(),
         model: model.into(),
         speech_per_million_bytes: speech * 1e6,
         input_per_million_tokens: input * 1e6,
         output_per_million_tokens: output * 1e6,
+        budget_version: 1,
         ..Default::default()
     };
     let mut books = Vec::new();
@@ -140,7 +164,7 @@ pub async fn calculate(
             estimate.audiobook_bytes += paste.text.len() as u64;
         }
         if matches!(paste.outputs, Outputs::Podcast | Outputs::Both) {
-            estimate.podcasts += 1;
+            estimate.add_podcast((3, 5, 3));
         }
     }
     *status.lock().await = estimate.clone();
@@ -160,13 +184,14 @@ pub async fn calculate(
                     || app.auto_generate.contains(&JobKind::Research),
             ),
         };
-        if podcast {
-            estimate.podcasts += 1;
-        }
-        match measure_book(app, &book, scratch).await
+        match measure_book(app, &book, scratch, podcast).await
         {
-            Ok(bytes) => {
+            Ok((bytes, chapters)) => {
                 estimate.measured += 1;
+                if podcast {
+                    let budget = chapters.map(|n| voxloom_adapters::open_notebook::NotebookLibrary::podcast_budget(&book,n)).unwrap_or((25,40,8));
+                    estimate.add_podcast(budget);
+                }
                 if audio {
                     estimate.audiobook_bytes += bytes;
                 }
@@ -174,7 +199,7 @@ pub async fn calculate(
                     estimate.research_bytes += bytes;
                 }
             }
-            Err(_) => estimate.missing += 1,
+            Err(_) => { estimate.missing += 1; if podcast { estimate.add_podcast((25,40,8)); } }
         }
         estimate.update_cost();
         *status.lock().await = estimate.clone();
@@ -199,9 +224,20 @@ mod tests {
         };
         estimate.update_cost();
         assert!((estimate.low_usd - 15.0).abs() < 0.001);
-        assert!((estimate.high_usd - 20.25).abs() < 0.001);
+        assert!((estimate.high_usd - 15.0).abs() < 0.001);
         estimate.podcasts = 10;
         estimate.update_cost();
         assert!(estimate.high_usd > estimate.low_usd && estimate.low_usd > 15.0);
+        assert_eq!(estimate.language_high_usd, 0.0);
+        assert_eq!(estimate.language_low_usd, 0.0);
+    }
+    #[test]
+    fn brief_podcast_has_smaller_speech_budget_and_free_language() {
+        let mut estimate = Estimate { budget_version: 1, speech_per_million_bytes: 15.0, ..Default::default() };
+        estimate.add_podcast((3, 5, 3));
+        estimate.update_cost();
+        assert!((estimate.podcast_low_usd - 0.03375).abs() < 0.000001);
+        assert!((estimate.podcast_high_usd - 0.07875).abs() < 0.000001);
+        assert_eq!(estimate.language_high_usd, 0.0);
     }
 }

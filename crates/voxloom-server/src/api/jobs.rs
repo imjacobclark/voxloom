@@ -31,6 +31,7 @@ pub struct JobDto {
     pub completed_stages: Vec<String>,
     pub generation_progress: Option<String>,
     pub generation_device: Option<String>,
+    pub generation_mode: Option<String>,
     pub notebook_url: Option<String>,
     pub notebook_podcast_urls: Vec<String>,
     pub failure: Option<FailureDto>,
@@ -58,6 +59,7 @@ impl From<Job> for JobDto {
                 .collect(),
             generation_progress: None,
             generation_device: None,
+            generation_mode: j.checkpoint.get("generation_mode").map(str::to_owned),
             notebook_url: j.checkpoint.get("notebook_url").map(str::to_owned),
             notebook_podcast_urls: j
                 .checkpoint
@@ -107,6 +109,13 @@ pub(crate) async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
     }
     if matches!(dto.state.as_str(), "extracting" | "generating") {
         let dir = s.work_dir.join(&dto.id);
+        if dto.generation_mode.is_none() {
+            if let Ok(raw) = tokio::fs::read(dir.join("generation-mode.json")).await {
+                if let Ok(mode) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    dto.generation_mode = mode["mode"].as_str().map(str::to_owned);
+                }
+            }
+        }
         dto.generation_progress = tokio::fs::read_to_string(dir.join("generation-progress"))
             .await
             .ok()

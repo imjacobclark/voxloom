@@ -121,13 +121,15 @@ impl NotebookLibrary {
         value["turbo_model_id"].as_str().map(str::to_owned)
     }
 
-    async fn explicit_turbo(&self, book: &Book, epoch: &str) -> bool {
+    async fn explicit_mode(&self, book: &Book, epoch: &str) -> Option<(String, Option<String>)> {
         if let Some(root) = self.links_root.parent() {
             if let Ok(mut entries) = tokio::fs::read_dir(root.join("pastes")).await {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     if entry.path().extension().and_then(|s|s.to_str()) != Some("json") { continue; }
                     let paste = read_json(&entry.path()).await;
-                    if paste["book_id"] == book.id.to_string() && paste["turbo_epoch"] == epoch { return true; }
+                    if paste["book_id"] == book.id.to_string() && paste["turbo_epoch"] == epoch {
+                        return Some((paste["generation_mode"].as_str().unwrap_or("turbo").into(), paste["generation_model_id"].as_str().map(str::to_owned)));
+                    }
                 }
             }
         }
@@ -147,11 +149,13 @@ impl NotebookLibrary {
             if let Some(id) = bookmark {
                 if let Some(root) = self.links_root.parent() {
                     let selection = read_json(&root.join("turbo-intake").join(format!("linkding-{id}.json"))).await;
-                    return selection["epoch"] == epoch;
+                    if selection["epoch"] == epoch {
+                        return Some((selection["mode"].as_str().unwrap_or("turbo").into(), selection["model_id"].as_str().map(str::to_owned)));
+                    }
                 }
             }
         }
-        false
+        None
     }
 
     async fn assign_mode(&self, ctx: &mut StageContext<'_>) -> Result<(), StageError> {
@@ -160,15 +164,15 @@ impl NotebookLibrary {
         let selected = if existing["mode"].is_string() {
             existing
         } else if let Some(model) = ctx.checkpoint.get("turbo_model_id") {
-            json!({"mode":"turbo","turbo_model_id":model})
+            json!({"mode":ctx.checkpoint.get("generation_mode").unwrap_or("turbo"),"turbo_model_id":model})
         } else if ctx.checkpoint.get("generation_mode") == Some("local") {
             json!({"mode":"local"})
         } else {
             let settings = read_json(&self.links_root.parent().ok_or_else(||error("Missing state directory"))?.join("reset-status.json")).await;
-            let turbo = settings["mode"]=="turbo" || self.explicit_turbo(ctx.book, settings["turbo_epoch"].as_str().unwrap_or("initial")).await;
-            if turbo {
-                let model = settings["turbo_model_id"].as_str().ok_or_else(||error("Select an OpenRouter model in Turbo settings"))?;
-                json!({"mode":"turbo","turbo_model_id":model,"model":settings["turbo_model_name"]})
+            let (mode, model_id) = self.explicit_mode(ctx.book, settings["turbo_epoch"].as_str().unwrap_or("initial")).await.unwrap_or_else(|| (settings["mode"].as_str().unwrap_or("local").into(), None));
+            if matches!(mode.as_str(), "hybrid" | "turbo") {
+                let model = model_id.as_deref().or_else(||settings["turbo_model_id"].as_str()).ok_or_else(||error("Select an OpenRouter model in Turbo settings"))?;
+                json!({"mode":mode,"turbo_model_id":model,"model":settings["turbo_model_name"]})
             } else { json!({"mode":"local"}) }
         };
         let partial = path.with_extension("partial");
@@ -199,7 +203,8 @@ impl NotebookLibrary {
             let input = model["pricing"]["prompt"].as_str()?.parse::<f64>().ok()?;
             let output = model["pricing"]["completion"].as_str()?.parse::<f64>().ok()?;
             if !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0 { return None; }
-            Some(json!({"id":model["id"],"name":model["name"],"input_per_million":input*1e6,"output_per_million":output*1e6,"context_length":model["context_length"]}))
+            let cache_read = model["pricing"]["input_cache_read"].as_str().and_then(|rate| rate.parse::<f64>().ok()).filter(|rate| rate.is_finite() && *rate >= 0.0).map(|rate|rate*1e6);
+            Some(json!({"id":model["id"],"name":model["name"],"input_per_million":input*1e6,"output_per_million":output*1e6,"cache_read_per_million":cache_read,"context_length":model["context_length"]}))
         }).collect())
     }
 
@@ -218,17 +223,27 @@ impl NotebookLibrary {
     }
 
     /// Extract the same cleaned text used for narration without submitting any inference.
-    pub async fn estimate_book_bytes(&self, book: &Book, scratch: &Path) -> Result<u64, StageError> {
+    pub async fn estimate_book_bytes(&self, book: &Book, scratch: &Path) -> Result<(u64, usize), StageError> {
         tokio::fs::create_dir_all(scratch).await.map_err(|e| error(e.to_string()))?;
         let result = async {
             let input = scratch.join("input");
             tokio::fs::create_dir_all(&input).await.map_err(|e| error(e.to_string()))?;
             let filename = self.source.fetch(book, &input).await?;
             let extracted = self.extractor.extract(&input.join(filename), scratch).await?;
-            Ok(tokio::fs::metadata(extracted.book).await.map_err(|e| error(e.to_string()))?.len())
+            Ok((tokio::fs::metadata(extracted.book).await.map_err(|e| error(e.to_string()))?.len(), extracted.chapter_count))
         }.await;
         let _ = tokio::fs::remove_dir_all(scratch).await;
         result
+    }
+    /// Match the native Notebook episode profiles' intended duration and segment count.
+    pub fn podcast_budget(book: &Book, chapters: usize) -> (u64, u64, u64) {
+        match select_format(book, chapters).as_str() {
+            "brief" => (3, 5, 3),
+            "technical" => (20, 40, 9),
+            "fiction" => (20, 30, 7),
+            "documentary" => (25, 45, 9),
+            _ => (25, 40, 8),
+        }
     }
     pub fn new(
         base: Url,

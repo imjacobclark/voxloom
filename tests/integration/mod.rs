@@ -93,8 +93,9 @@ async fn claim_prioritizes_measured_short_sources() {
     let (long, _) = s.upsert(&book("long")).await.unwrap();
     let (short, _) = s.upsert(&book("short")).await.unwrap();
     let (unknown, _) = s.upsert(&book("unknown")).await.unwrap();
-    s.record_content_size(&long, 10000).await.unwrap();
-    s.record_content_size(&short, 100).await.unwrap();
+    s.record_content_size(&long, 10000, 10).await.unwrap();
+    s.record_content_size(&short, 100, 1).await.unwrap();
+    assert_eq!(s.content_size(&short).await.unwrap(), Some((100, Some(1))));
     for b in [&long, &unknown, &short] {
         s.insert_if_absent(&queued_job(b, b.external_id.as_str())).await.unwrap();
     }

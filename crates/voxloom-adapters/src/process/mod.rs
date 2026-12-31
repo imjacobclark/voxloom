@@ -367,7 +367,7 @@ impl MediaGenerator for CommandGenerator {
         ];
         let vars_ref: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let mut spec = self.spec.clone();
-        if ctx.checkpoint.get("turbo_model_id").is_some() {
+        if ctx.checkpoint.get("turbo_model_id").is_some() && ctx.checkpoint.get("generation_mode").unwrap_or("turbo") == "turbo" {
             spec.env.insert("VOXLOOM_FISH_MODEL".into(), "fish-audio/s2-pro".into());
         }
         let out = run(&spec, &vars_ref, &dir).await?;

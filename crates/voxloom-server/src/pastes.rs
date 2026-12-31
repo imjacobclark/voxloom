@@ -33,6 +33,10 @@ pub struct Paste {
     pub turbo: bool,
     #[serde(default)]
     pub turbo_epoch: Option<String>,
+    #[serde(default)]
+    pub generation_mode: Option<String>,
+    #[serde(default)]
+    pub generation_model_id: Option<String>,
     pub state: String,
     pub bookorbit_id: Option<u64>,
     pub book_id: Option<BookId>,
@@ -44,7 +48,7 @@ pub struct Paste {
 
 impl Paste {
     pub fn view(&self) -> serde_json::Value {
-        serde_json::json!({"id":self.id,"title":self.title,"author":self.author,"outputs":self.outputs,"turbo":self.turbo,"state":self.state,"bookorbit_id":self.bookorbit_id,"book_id":self.book_id,"error":self.error,"created_at":self.created_at})
+        serde_json::json!({"id":self.id,"title":self.title,"author":self.author,"outputs":self.outputs,"turbo":self.turbo,"generation_mode":self.generation_mode,"state":self.state,"bookorbit_id":self.bookorbit_id,"book_id":self.book_id,"error":self.error,"created_at":self.created_at})
     }
 }
 
@@ -134,6 +138,8 @@ impl Pastes {
         author: Option<String>,
         outputs: Outputs,
         turbo_epoch: Option<String>,
+        generation_mode: Option<String>,
+        generation_model_id: Option<String>,
     ) -> Result<Paste, CoreError> {
         let _guard = self.gate.lock().await;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -147,8 +153,10 @@ impl Pastes {
             title,
             author,
             outputs,
-            turbo: turbo_epoch.is_some(),
+            turbo: generation_mode.as_deref() == Some("turbo"),
             turbo_epoch,
+            generation_mode,
+            generation_model_id,
             state: "queued".into(),
             bookorbit_id: None,
             book_id: None,

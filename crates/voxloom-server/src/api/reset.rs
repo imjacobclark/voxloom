@@ -13,6 +13,7 @@ pub struct ResetRequest {
     pub confirmation: String,
     #[serde(default)]
     pub turbo: bool,
+    pub mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -22,10 +23,11 @@ pub struct EstimateQuery {
 }
 
 #[derive(Deserialize)]
-pub struct TurboSettings { model: Option<String>, #[serde(default)] local: bool }
+pub struct TurboSettings { model: Option<String>, #[serde(default)] local: bool, mode: Option<String> }
 
 pub async fn settings(State(app):State<AppState>, Json(request):Json<TurboSettings>) -> Result<Json<ResetStatus>,ApiError> {
-    let status = app.reset.configure_turbo(&app,request.model,request.local).await.map_err(|error|ApiError::new(StatusCode::CONFLICT,"turbo_settings",error))?;
+    let mode = request.mode.as_deref().or(request.local.then_some("local"));
+    let status = app.reset.configure_turbo(&app,request.model,mode).await.map_err(|error|ApiError::new(StatusCode::CONFLICT,"turbo_settings",error))?;
     Ok(Json(status))
 }
 
@@ -36,9 +38,11 @@ pub async fn models(State(app):State<AppState>) -> Result<Json<serde_json::Value
     if estimate.state == "completed" {
         for model in &mut models {
             if let (Some(input),Some(output)) = (model["input_per_million"].as_f64(),model["output_per_million"].as_f64()) {
-                let (low,high) = estimate.comparison(input,output);
-                model["low_usd"] = serde_json::json!(low);
-                model["high_usd"] = serde_json::json!(high);
+                let cost = estimate.comparison(input,output);
+                model["low_usd"] = serde_json::json!(cost.low_usd);
+                model["high_usd"] = serde_json::json!(cost.high_usd);
+                model["language_low_usd"] = serde_json::json!(cost.language_low_usd);
+                model["language_high_usd"] = serde_json::json!(cost.language_high_usd);
             }
         }
     }
@@ -63,12 +67,9 @@ pub async fn start(
     State(app): State<AppState>,
     Json(request): Json<ResetRequest>,
 ) -> Result<(StatusCode, Json<ResetStatus>), ApiError> {
-    if request.confirmation
-        != if request.turbo {
-            "RESET TURBO"
-        } else {
-            "RESET"
-        }
+    let mode = request.mode.as_deref().unwrap_or(if request.turbo { "turbo" } else { "local" });
+    crate::reset::validate_mode(mode).map_err(ApiError::bad_request)?;
+    if request.confirmation != match mode { "turbo" => "RESET TURBO", "hybrid" => "RESET HYBRID", _ => "RESET" }
     {
         return Err(ApiError::bad_request(
             "Type the displayed confirmation to regenerate the library",
@@ -77,7 +78,7 @@ pub async fn start(
     let status = app
         .reset
         .clone()
-        .start(app, request.turbo)
+        .start(app, mode)
         .await
         .map_err(|error| ApiError::new(StatusCode::CONFLICT, "reset_unavailable", error))?;
     Ok((StatusCode::ACCEPTED, Json(status)))

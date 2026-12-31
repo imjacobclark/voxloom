@@ -25,25 +25,56 @@ const turboRecommendations = [
   ['qwen/qwen4-35b-a3b','Excellent value for high-volume regeneration'],
 ]
 const dollar = value => new Intl.NumberFormat('en-US', {style:'currency',currency:'USD',maximumFractionDigits:4}).format(value)
+const currency = value => new Intl.NumberFormat('en-US', {style:'currency',currency:'USD'}).format(value)
+const generationModes = [
+  {value:'local',label:'All local',description:'Local research, transcripts and Fish S2 Pro speech on Saturn.'},
+  {value:'hybrid',label:'Hybrid',description:'OpenRouter research and transcripts, local Fish S2 Pro speech.'},
+  {value:'turbo',label:'All OpenRouter',description:'OpenRouter research, transcripts and Fish S2 Pro speech.'},
+]
+const modeLabel = value => generationModes.find(mode=>mode.value===value)?.label || 'All local'
+const modeRange = (cost,mode) => mode==='local'?[0,0]:mode==='hybrid'?[cost.language_low_usd,cost.language_high_usd]:[cost.low_usd,cost.high_usd]
+const costRange = ([low,high]) => low==null||high==null?'—':low===high?currency(low):`${currency(low)} – ${currency(high)}`
+function ModeSelect({value,onChange,defaultMode,disabled=false,label='Generation mode'}) {
+  const effective = value||defaultMode||'local'
+  return <div className="space-y-1.5"><label className="block space-y-1 text-sm font-medium">{label}<select className="block h-10 w-full max-w-80 rounded-md border bg-background px-3 text-sm" value={value} onChange={e=>onChange(e.target.value)} disabled={disabled}>{defaultMode&&<option value="">Library default · {modeLabel(defaultMode)}</option>}{generationModes.map(mode=><option key={mode.value} value={mode.value}>{mode.label}</option>)}</select></label><p className="text-sm text-muted-foreground">{generationModes.find(mode=>mode.value===effective)?.description}</p></div>
+}
+function IntakeMode({mode,setMode,model,setModel,defaultMode,defaultModel,models,estimate,text,outputs,title=''}) {
+  const effectiveMode = mode||defaultMode
+  const selected = models.find(candidate=>candidate.id===(model||defaultModel))
+  const bytes = text==null?null:new TextEncoder().encode(text).length
+  const audio = outputs==='both'||outputs==='audiobook'
+  const podcast = outputs==='both'||outputs==='podcast'
+  const tokens = (bytes||0)/3.5
+  const input = (selected?.input_per_million||0)/1e6
+  const output = (selected?.output_per_million||0)/1e6
+  const speech = (estimate?.speech_per_million_bytes||0)/1e6
+  const [lowMinutes, highMinutes, segments] = /lean|programming|proof|mathemat|calculus|transformer|rust|software|engineering|type theory|computer|algorithm/i.test(title)?[20,40,9]:/novel|stories|fiction/i.test(title)?[20,30,7]:/history|memoir|biography/i.test(title)?[25,45,9]:[3,5,3]
+  const podcastFactor = podcast?segments/8:0
+  const language = [(tokens*1.3+podcastFactor*25000)*input+(tokens*.12+podcastFactor*10000)*output,(tokens*3+podcastFactor*100000)*input+(tokens*.5+podcastFactor*35000)*output]
+  const cost = effectiveMode==='local'?[0,0]:effectiveMode==='hybrid'?language:language.map((amount,index)=>amount+((audio?bytes:0)+(podcast?(index?highMinutes*1050:lowMinutes*750):0))*speech)
+  return <div className="mt-3 space-y-3 rounded-lg border p-3"><ModeSelect value={mode} onChange={setMode} defaultMode={defaultMode}/>{effectiveMode!=='local'&&<label className="block space-y-1 text-sm font-medium">Language model<select className="block h-10 w-full rounded-md border bg-background px-3 text-sm" value={model} onChange={e=>setModel(e.target.value)}><option value="">Library default · {defaultModel}</option>{models.map(candidate=><option value={candidate.id} key={candidate.id}>{candidate.name} · {dollar(candidate.input_per_million)} / {dollar(candidate.output_per_million)} per 1M</option>)}</select></label>}{effectiveMode==='local'?<p className="text-sm font-medium">$0.00 OpenRouter charges</p>:bytes==null?<p className="text-xs text-muted-foreground">Cost depends on extracted page length. {effectiveMode==='turbo'&&estimate?.speech_per_million_bytes?`Fish speech costs ${currency(estimate.speech_per_million_bytes)} per million UTF-8 bytes.`:''}</p>:selected&&bytes>0&&(effectiveMode==='hybrid'||speech>0)?<p className="text-sm font-medium">Estimated OpenRouter cost {costRange(cost)}</p>:null}</div>
+}
 
 function TurboModels({ models, selected, estimate, busy, error, onSelect, onEstimate }) {
   const [search, setSearch] = useState('')
   const [sort, setSort] = useState('suitability')
   const [all, setAll] = useState(false)
+  const [estimateMode, setEstimateMode] = useState('hybrid')
   const ranking = new Map(turboRecommendations.map(([id,reason],index)=>[id,{rank:index+1,reason}]))
   const rows = models.filter(model=>(all||search||ranking.has(model.id)||model.id===selected)&&`${model.name} ${model.id}`.toLowerCase().includes(search.toLowerCase())).sort((a,b)=>{
     if(sort==='input')return a.input_per_million-b.input_per_million
     if(sort==='output')return a.output_per_million-b.output_per_million
-    if(sort==='total')return (a.high_usd??Infinity)-(b.high_usd??Infinity)
+    if(sort==='total')return (modeRange(a,estimateMode)[1]??Infinity)-(modeRange(b,estimateMode)[1]??Infinity)
     return (ranking.get(a.id)?.rank??999)-(ranking.get(b.id)?.rank??999)||a.name.localeCompare(b.name)
   })
   return <Card className="gap-4 py-5"><CardHeader><CardTitle className="text-lg">Turbo language model</CardTitle><p className="text-sm text-muted-foreground">Ranked by expected suitability for research and spoken dialogue. This is a curated assessment, not a measured Voxloom benchmark. OpenRouter prices are live.</p></CardHeader><CardContent className="space-y-4">
     <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm text-muted-foreground">Selected model</p><p className="font-medium break-all">{selected}</p></div><Button variant="outline" onClick={onEstimate} disabled={estimate?.state==='running'}>{estimate?.state==='running'?'Measuring library…':estimate?.state==='completed'?'Recalculate library cost':'Estimate library cost'}</Button></div>
     {estimate?.state==='running'&&<p role="status" className="text-sm text-muted-foreground">{estimate.message||'Preparing estimate'} · {estimate.measured+estimate.missing} / {estimate.books||'…'}</p>}
-    {estimate?.state==='completed'&&<p className="text-sm text-muted-foreground" role="status">Measured {estimate.measured} of {estimate.books} sources. Library ranges include Fish S2 Pro speech, research, dialogue and review.{estimate.missing?` ${estimate.missing} sources could not be measured.`:''}</p>}
+    <ModeSelect value={estimateMode} onChange={setEstimateMode} label="Compare estimates for"/>
+    {estimate?.state==='completed'&&<div className="space-y-2 rounded-lg border p-3" role="status"><p className="text-sm text-muted-foreground">Measured {estimate.measured} of {estimate.books} sources.{!estimate.budget_version&&" Recalculate to include chapter-specific podcast lengths."}{estimate.missing?` ${estimate.missing} sources could not be measured.`:''}</p><div className="grid gap-3 sm:grid-cols-3">{generationModes.map(mode=><div key={mode.value}><p className="text-sm text-muted-foreground">{mode.label}</p><p className="font-semibold tabular-nums">{costRange(modeRange(estimate,mode.value))}</p></div>)}</div><p className="text-xs text-muted-foreground">Cloud Fish speech: {currency(estimate.audiobook_usd)} audiobook narration, {costRange([estimate.podcast_low_usd,estimate.podcast_high_usd])} podcasts. Hybrid and all local have no cloud speech charge. Listed model prices include current provider promotions; routing and cache hits can change actual charges.</p></div>}
     {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}
     <div className="flex flex-wrap gap-2"><Input aria-label="Search models" placeholder="Search OpenRouter models" className="sm:w-64" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="Sort models" className="h-10 rounded-md border bg-background px-3 text-sm" value={sort} onChange={e=>setSort(e.target.value)}><option value="suitability">Suitability</option><option value="input">Lowest input price</option><option value="output">Lowest output price</option><option value="total">Lowest library estimate</option></select><Button variant="outline" onClick={()=>setAll(!all)}>{all?'Recommended models':'All compatible models'}</Button></div>
-    <Table className="content-table"><TableHeader><TableRow><TableHead>Model</TableHead><TableHead>Input / 1M</TableHead><TableHead>Output / 1M</TableHead><TableHead>Library estimate</TableHead><TableHead/></TableRow></TableHeader><TableBody>{rows.slice(0,all||search?100:10).map(model=><TableRow key={model.id}><TableCell className="whitespace-normal"><span className="font-medium">{model.name}</span>{ranking.has(model.id)&&<p className="text-xs text-muted-foreground mt-1">{ranking.get(model.id).rank}. {ranking.get(model.id).reason}</p>}</TableCell><TableCell data-label="Input / 1M">{dollar(model.input_per_million)}</TableCell><TableCell data-label="Output / 1M">{dollar(model.output_per_million)}</TableCell><TableCell data-label="Library estimate">{model.low_usd!=null?`${dollar(model.low_usd)} – ${dollar(model.high_usd)}`:'—'}</TableCell><TableCell><Button size="sm" variant={model.id===selected?'secondary':'outline'} disabled={busy||model.id===selected} onClick={()=>onSelect(model.id)}>{model.id===selected?'Selected':'Use model'}</Button></TableCell></TableRow>)}{!rows.length&&<TableRow><TableCell colSpan={5} className="text-muted-foreground py-6 text-center">{models.length?'No matching models':'Loading models…'}</TableCell></TableRow>}</TableBody></Table>
+    <Table className="content-table"><TableHeader><TableRow><TableHead>Model</TableHead><TableHead>Input / 1M</TableHead><TableHead>Output / 1M</TableHead><TableHead>Language cost</TableHead><TableHead>{modeLabel(estimateMode)} estimate</TableHead><TableHead/></TableRow></TableHeader><TableBody>{rows.slice(0,all||search?100:10).map(model=><TableRow key={model.id}><TableCell className="whitespace-normal"><span className="font-medium">{model.name}</span>{ranking.has(model.id)&&<p className="text-xs text-muted-foreground mt-1">{ranking.get(model.id).rank}. {ranking.get(model.id).reason}</p>}</TableCell><TableCell data-label="Input / 1M">{dollar(model.input_per_million)}{model.cache_read_per_million!=null&&<p className="text-xs text-muted-foreground">Cached {dollar(model.cache_read_per_million)}</p>}</TableCell><TableCell data-label="Output / 1M">{dollar(model.output_per_million)}</TableCell><TableCell data-label="Language cost">{costRange([model.language_low_usd,model.language_high_usd])}</TableCell><TableCell data-label={`${modeLabel(estimateMode)} estimate`}>{costRange(modeRange(model,estimateMode))}</TableCell><TableCell><Button size="sm" variant={model.id===selected?'secondary':'outline'} disabled={busy||model.id===selected} onClick={()=>onSelect(model.id)}>{model.id===selected?'Selected':'Use model'}</Button></TableCell></TableRow>)}{!rows.length&&<TableRow><TableCell colSpan={6} className="text-muted-foreground py-6 text-center">{models.length?'No matching models':'Loading models…'}</TableCell></TableRow>}</TableBody></Table>
     {rows.length>100&&<p className="text-xs text-muted-foreground">Showing 100 of {rows.length} models. Search to narrow the results.</p>}
   </CardContent></Card>
 }
@@ -170,36 +201,39 @@ function App() {
   const [token, setToken] = useState('')
   const [bookmarkUrl, setBookmarkUrl] = useState('')
   const [bookmarkTags, setBookmarkTags] = useState('')
-  const [bookmarkTurbo, setBookmarkTurbo] = useState(false)
-  const [pasteTurbo, setPasteTurbo] = useState(false)
+  const [bookmarkMode, setBookmarkMode] = useState('')
+  const [pasteMode, setPasteMode] = useState('')
+  const [bookmarkModel, setBookmarkModel] = useState('')
+  const [pasteModel, setPasteModel] = useState('')
   const [bookmarkResult, setBookmarkResult] = useState(null)
   const [bookmarkError, setBookmarkError] = useState('')
   const [savingBookmark, setSavingBookmark] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
-  const [turboReset, setTurboReset] = useState(false)
+  const [resetMode, setResetMode] = useState('local')
+  const [pendingMode, setPendingMode] = useState(null)
   const [turboEstimate, setTurboEstimate] = useState(null)
   const [estimateError, setEstimateError] = useState('')
   const [turboModels, setTurboModels] = useState([])
   const [modelError, setModelError] = useState('')
   const [resetConfirmation, setResetConfirmation] = useState('')
   const resetting = ['running', 'failed'].includes(data.reset?.state)
-  const requiredConfirmation = turboReset ? 'RESET TURBO' : 'RESET'
-  const retryTurbo = data.reset?.state === 'failed' && data.reset.mode === 'turbo'
+  const requiredConfirmation = resetMode==='turbo'?'RESET TURBO':resetMode==='hybrid'?'RESET HYBRID':'RESET'
+  const retryReset = data.reset?.state === 'failed'
+  const defaultMode = data.reset?.mode || 'local'
   const selectedModel = data.reset?.turbo_model_name || 'qwen/qwen4-35b-a3b'
-  const usd = value => new Intl.NumberFormat('en-US', { style:'currency', currency:'USD' }).format(value)
   async function calculateTurbo() {
     setEstimateError(''); setTurboEstimate(null)
     try { setTurboEstimate(await api('/library/turbo/estimate?calculate=true')) }
     catch(e) { setEstimateError(e.message) }
   }
   useEffect(() => {
-    if (page!=='settings'||!data.reset?.turbo_enabled) return
+    if (!['settings','add'].includes(page)||!data.reset?.turbo_enabled) return
     let active = true
     api('/library/turbo/estimate').then(value=>{if(active)setTurboEstimate(value)}).catch(e=>{if(active)setEstimateError(e.message)})
     return ()=>{active=false}
   },[page,data.reset?.turbo_enabled])
   useEffect(() => {
-    if (page!=='settings'||!data.reset?.turbo_enabled) return
+    if (!['settings','add'].includes(page)||!data.reset?.turbo_enabled) return
     let active=true
     api('/library/turbo/models').then(value=>{if(active){setTurboModels(value.models);setModelError('')}}).catch(e=>{if(active)setModelError(e.message)})
     return ()=>{active=false}
@@ -213,18 +247,18 @@ function App() {
     }, 2000)
     return ()=>{active=false;clearInterval(timer)}
   }, [turboEstimate?.state])
-  async function configureTurbo(model,local=false) {
+  async function configureTurbo(model,mode=null) {
     setBusy(true);setModelError('')
-    try {const reset=await api('/library/turbo/settings',{method:'POST',body:JSON.stringify({model,local})});setData(previous=>({...previous,reset}));if(model&&turboEstimate?.state==='completed')await calculateTurbo()}
+    try {const reset=await api('/library/turbo/settings',{method:'POST',body:JSON.stringify({model,mode})});setData(previous=>({...previous,reset}));if(mode)setPendingMode(null);if(model&&turboEstimate?.state==='completed')await calculateTurbo()}
     catch(e){setModelError(e.message)}finally{setBusy(false)}
   }
-  async function openReset(turbo) {
-    setTurboReset(turbo); setResetConfirmation(''); setConfirmReset(true)
-    if (turbo && !retryTurbo) {
+  async function openReset(mode) {
+    setResetMode(mode); setResetConfirmation(''); setConfirmReset(true)
+    if (mode!=='local' && !retryReset) {
       try {
         const estimate = turboEstimate || await api('/library/turbo/estimate')
         setTurboEstimate(estimate)
-        if (estimate.state!=='running' && (estimate.state!=='completed'||estimate.model!==selectedModel)) await calculateTurbo()
+        if (estimate.state!=='running' && (estimate.state!=='completed'||estimate.model!==selectedModel||!estimate.budget_version)) await calculateTurbo()
       } catch(e) {setEstimateError(e.message)}
     }
   }
@@ -232,7 +266,7 @@ function App() {
     event.preventDefault()
     setBusy(true)
     try {
-      await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation, turbo:turboReset }) })
+      await api('/library/reset', { method: 'POST', body: JSON.stringify({ confirmation: resetConfirmation, mode:resetMode }) })
       setConfirmReset(false)
       setResetConfirmation('')
       await load()
@@ -247,12 +281,12 @@ function App() {
     try {
       const result = await api('/linkding/bookmarks', {
         method: 'POST',
-        body: JSON.stringify({ url: bookmarkUrl.trim(), tags: bookmarkTags.split(',').map(tag => tag.trim()).filter(Boolean), turbo:bookmarkTurbo })
+        body: JSON.stringify({ url: bookmarkUrl.trim(), tags: bookmarkTags.split(',').map(tag => tag.trim()).filter(Boolean), mode:bookmarkMode||(bookmarkModel?defaultMode:null), model:(bookmarkMode||defaultMode)==='local'?null:bookmarkModel||null })
       })
       setBookmarkResult(result)
       setBookmarkUrl('')
       setBookmarkTags('')
-      setBookmarkTurbo(false)
+      setBookmarkMode(''); setBookmarkModel('')
     } catch (e) {
       setBookmarkError(e.message)
     } finally {
@@ -272,8 +306,8 @@ function App() {
   async function savePaste(event) {
     event.preventDefault(); setPasteError(''); setPasteMessage(''); setPasteBusy(true)
     try {
-      const item=await api('/content/pastes',{method:'POST',body:JSON.stringify({text:pasteText,title:pasteTitle||null,author:pasteAuthor||null,outputs:pasteOutputs,turbo:pasteTurbo})})
-      setPasteMessage(`${item.title} · ${item.state}`); setPasteText(''); setPasteTitle(''); setPasteAuthor(''); setPasteTurbo(false); await load()
+      const item=await api('/content/pastes',{method:'POST',body:JSON.stringify({text:pasteText,title:pasteTitle||null,author:pasteAuthor||null,outputs:pasteOutputs,mode:pasteMode||(pasteModel?defaultMode:null),model:(pasteMode||defaultMode)==='local'?null:pasteModel||null})})
+      setPasteMessage(`${item.title} · ${item.state}`); setPasteText(''); setPasteTitle(''); setPasteAuthor(''); setPasteMode(''); setPasteModel(''); await load()
     } catch(e) {setPasteError(e.message)} finally {setPasteBusy(false)}
   }
   useEffect(() => {
@@ -363,7 +397,7 @@ function App() {
             <label className="w-full space-y-1.5 text-sm font-medium lg:max-w-72">Tags<Input className="mt-1.5" placeholder="research, reading" value={bookmarkTags} onChange={event => setBookmarkTags(event.target.value)} /></label>
             <Button disabled={resetting || savingBookmark || !bookmarkUrl.trim()} type="submit">{savingBookmark ? 'Saving…' : 'Add bookmark'}</Button>
           </form>
-          {data.reset?.turbo_enabled&&<label className="mt-3 flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-primary" checked={bookmarkTurbo} onChange={e=>setBookmarkTurbo(e.target.checked)}/>Turbo Mode for this link (paid OpenRouter)</label>}
+          {data.reset?.turbo_enabled&&<IntakeMode mode={bookmarkMode} setMode={setBookmarkMode} model={bookmarkModel} setModel={setBookmarkModel} defaultMode={defaultMode} defaultModel={selectedModel} models={turboModels} estimate={turboEstimate}/>}
           {bookmarkError && <p className="mt-3 text-sm text-destructive" role="alert">{bookmarkError}</p>}
           {bookmarkResult && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm" role="status"><CircleCheck className="size-4 text-success" />Saved {bookmarkResult.title || 'bookmark'} to Linkding.<Link href={bookmarkResult.linkding_url}>Open bookmark</Link></div>}
         </CardContent>
@@ -372,7 +406,7 @@ function App() {
         <form onSubmit={savePaste} className="space-y-3">
           <div className="grid gap-3 md:grid-cols-2"><label className="space-y-1 text-sm">Title (optional)<Input placeholder="Suggested from your text" value={pasteTitle} onChange={e=>setPasteTitle(e.target.value)} /></label><label className="space-y-1 text-sm">Author (optional)<Input value={pasteAuthor} onChange={e=>setPasteAuthor(e.target.value)} /></label></div>
           <label className="block space-y-1 text-sm">Content<textarea required rows={7} value={pasteText} onChange={e=>setPasteText(e.target.value)} placeholder="Paste an article, notes or other text…" className="w-full rounded-md border bg-background p-3 text-sm resize-y focus-visible:ring-2 focus-visible:ring-ring" /></label>
-          {data.reset?.turbo_enabled&&<label className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-primary" checked={pasteTurbo} onChange={e=>setPasteTurbo(e.target.checked)}/>Turbo Mode for this content (paid OpenRouter)</label>}
+          {data.reset?.turbo_enabled&&<IntakeMode mode={pasteMode} setMode={setPasteMode} model={pasteModel} setModel={setPasteModel} defaultMode={defaultMode} defaultModel={selectedModel} models={turboModels} estimate={turboEstimate} text={pasteText} outputs={pasteOutputs} title={pasteTitle}/>}
           <div className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Output<select className="block h-9 rounded-md border bg-card px-3 text-sm" value={pasteOutputs} onChange={e=>setPasteOutputs(e.target.value)}><option value="both">Research, podcast and read-aloud</option><option value="podcast">Research and podcast</option><option value="audiobook">Research and read-aloud</option><option value="research">Research only</option></select></label><Button type="submit" disabled={resetting||pasteBusy||!pasteText.trim()}>{pasteBusy?'Saving…':'Add content'}</Button></div>
           <p className="text-xs text-muted-foreground">Creates a BookOrbit EPUB. The selected research model derives public search queries from your content.</p>
           {pasteError&&<p role="alert" className="text-sm text-destructive">{pasteError}</p>}{pasteMessage&&<p role="status" className="text-sm">{pasteMessage}</p>}
@@ -380,20 +414,21 @@ function App() {
         {data.pastes.entries.filter(p=>!p.book_id||p.state!=='imported').map(p=><div key={p.id} className="mt-3 rounded-md border p-3 flex flex-wrap gap-2 items-center"><span className="text-sm font-medium">{p.title}</span><Status state={p.state}/>{p.error&&<span className="text-xs text-destructive">{p.error}</span>}{['failed','uploading','verifying'].includes(p.state)&&<Button size="sm" variant="outline" disabled={resetting} onClick={()=>mutate(`/content/pastes/${p.id}/retry`)}>Retry import</Button>}</div>)}
       </CardContent></Card>}
       {inspect&&<PipelineInspector key={inspect.id} book={inspect} onClose={closeInspection}/>}
-      {page==='settings' && data.reset?.enabled && <Card className="gap-4"><CardHeader><CardTitle>Library maintenance</CardTitle></CardHeader><CardContent className="space-y-4"><p className="text-sm text-muted-foreground">Default generation mode: <strong>{data.reset.mode==='turbo'?'Turbo · OpenRouter':'Local · P100'}</strong></p>{data.reset.mode==='turbo'&&<div className="flex flex-wrap items-center gap-3"><Button disabled={busy||resetting} onClick={()=>configureTurbo(null,true)}>Switch to local (P100)</Button><p className="text-sm text-muted-foreground">Jobs already started retain their mode. Future jobs use the P100 unless you explicitly select Turbo for new content.</p></div>}<div className="flex flex-wrap gap-3"><Button variant="destructive" disabled={busy || data.reset.state==='running' || retryTurbo} onClick={()=>openReset(false)}>{data.reset.state==='failed'?'Retry library reset':'Reset and regenerate'}</Button>{data.reset.turbo_enabled&&<Button variant="outline" disabled={busy || data.reset.state==='running' || (data.reset.state==='failed'&&!retryTurbo)} onClick={()=>openReset(true)}>{retryTurbo?'Retry Turbo reset':'Reset & Regenerate in Turbo Mode'}</Button>}</div></CardContent></Card>}
+      {page==='settings' && data.reset?.enabled && <Card className="gap-4"><CardHeader><CardTitle>Library maintenance</CardTitle></CardHeader><CardContent className="space-y-4">{data.reset.turbo_enabled?<><p className="text-sm text-muted-foreground">Active mode: <strong>{modeLabel(defaultMode)}</strong></p><ModeSelect value={pendingMode||defaultMode} onChange={setPendingMode} disabled={busy||resetting} label="Default generation mode"/><div className="flex flex-wrap items-center gap-3"><Button disabled={busy||resetting||!pendingMode||pendingMode===defaultMode} onClick={()=>configureTurbo(null,pendingMode)}>Apply to queued and future jobs</Button><p className="text-sm text-muted-foreground">Full library estimate {turboEstimate?.state==='completed'?costRange(modeRange(turboEstimate,pendingMode||defaultMode)):(pendingMode||defaultMode)==='local'?'$0.00':'—'}</p></div><p className="text-sm text-muted-foreground">Switching applies to jobs that have not started. Running jobs retain their assigned mode.</p></>:<p className="text-sm">All local generation</p>}<div className="flex flex-wrap gap-3">{(data.reset.turbo_enabled?generationModes:generationModes.slice(0,1)).map(mode=><Button key={mode.value} variant={mode.value==='local'?'destructive':'outline'} disabled={busy||data.reset.state==='running'||(retryReset&&defaultMode!==mode.value)} onClick={()=>openReset(mode.value)}>{retryReset&&defaultMode===mode.value?`Retry ${mode.label} reset`:`Reset & regenerate · ${mode.label}`}</Button>)}</div></CardContent></Card>}
       {page==='settings'&&data.reset?.turbo_enabled&&<TurboModels models={turboModels} selected={selectedModel} estimate={turboEstimate} busy={busy||resetting} error={modelError||estimateError} onSelect={configureTurbo} onEstimate={calculateTurbo}/>}
-      <Dialog open={confirmReset} onOpenChange={open=>{setConfirmReset(open);if(!open)setResetConfirmation('')}}><DialogContent><DialogTitle className="mb-3 text-xl font-semibold">{turboReset?'Reset & Regenerate in Turbo Mode':'Reset and regenerate library?'}</DialogTitle>
+      <Dialog open={confirmReset} onOpenChange={open=>{setConfirmReset(open);if(!open)setResetConfirmation('')}}><DialogContent><DialogTitle className="mb-3 text-xl font-semibold">Reset & regenerate · {modeLabel(resetMode)}</DialogTitle>
         <DialogDescription asChild>
         <p className="mb-4 text-sm text-muted-foreground">Stop generation, remove Voxloom-generated audio, Notebook sources and research notes, and queue the entire library again. Original ebooks, bookmarks and manual Notebook content are preserved.</p>
         </DialogDescription>
-        {turboReset&&<div className="mb-4 space-y-3 rounded-lg border bg-muted p-4"><h3 className="font-semibold">Estimated OpenRouter cost</h3><p className="text-sm text-muted-foreground">Your content will be sent to OpenRouter for paid research, dialogue and speech. Embeddings and quality checks remain local. New content follows the selected default. Switch back to local in Settings at any time.</p>{retryTurbo?<p className="text-sm">Resume the previously confirmed Turbo reset.</p>:turboEstimate?.state==='completed'?<><p className="text-2xl font-semibold tabular-nums">{usd(turboEstimate.low_usd)} – {usd(turboEstimate.high_usd)}</p><p className="text-xs text-muted-foreground">{turboEstimate.measured} of {turboEstimate.books} sources measured · {turboEstimate.podcasts} podcasts. Based on cleaned text, expected transcript lengths and current API prices. Actual charges vary with reasoning, speech length and retries.</p><p className="text-xs text-muted-foreground">Fish: {usd(turboEstimate.speech_per_million_bytes)} / million bytes · {selectedModel}: {usd(turboEstimate.input_per_million_tokens)} input and {usd(turboEstimate.output_per_million_tokens)} output / million tokens.</p>{turboEstimate.missing>0&&<p className="text-sm text-destructive">{turboEstimate.missing} sources could not be measured. Their narration is excluded from the estimate.</p>}<Button variant="outline" size="sm" onClick={calculateTurbo}>Recalculate</Button></>:turboEstimate?.state==='failed'||estimateError?<><p role="alert" className="text-sm text-destructive">{estimateError||turboEstimate?.message}</p><Button variant="outline" onClick={calculateTurbo}>Retry estimate</Button></>:<p role="status" className="text-sm">{turboEstimate?.message||'Measuring library text…'} {turboEstimate?.books?`${turboEstimate.measured+turboEstimate.missing} / ${turboEstimate.books}`:''}</p>}</div>}
-        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type {requiredConfirmation} to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== requiredConfirmation || (turboReset&&!retryTurbo&&(turboEstimate?.state!=='completed'||turboEstimate.model!==selectedModel))}>{turboReset?'Start paid regeneration':'Reset library'}</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
+        {data.reset?.turbo_enabled&&!retryReset&&<ModeSelect value={resetMode} onChange={mode=>{setResetConfirmation('');openReset(mode)}} label="Regeneration mode"/>}
+        <div className="mb-4 space-y-3 rounded-lg border bg-muted p-4"><h3 className="font-semibold">Estimated OpenRouter cost</h3><p className="text-sm text-muted-foreground">{generationModes.find(mode=>mode.value===resetMode)?.description} Embeddings and quality checks remain local.</p>{resetMode==='local'?<p className="text-2xl font-semibold tabular-nums">$0.00</p>:retryReset?<p className="text-sm">Resume the previously confirmed reset.</p>:turboEstimate?.state==='completed'?<><p className="text-2xl font-semibold tabular-nums">{costRange(modeRange(turboEstimate,resetMode))}</p><p className="text-sm">Language model {costRange([turboEstimate.language_low_usd,turboEstimate.language_high_usd])} · Fish speech {resetMode==='hybrid'?'$0.00':costRange([turboEstimate.audiobook_usd+turboEstimate.podcast_low_usd,turboEstimate.audiobook_usd+turboEstimate.podcast_high_usd])}</p><p className="text-xs text-muted-foreground">{turboEstimate.measured} of {turboEstimate.books} sources measured · {turboEstimate.podcasts} podcasts. Based on cleaned text, expected transcript lengths and current API prices. Actual charges vary with reasoning, speech length, cache hits and retries.</p><p className="text-xs text-muted-foreground">{selectedModel}: {dollar(turboEstimate.input_per_million_tokens)} input and {dollar(turboEstimate.output_per_million_tokens)} output / million tokens.</p>{turboEstimate.missing>0&&<p className="text-sm text-destructive">{turboEstimate.missing} sources could not be measured.</p>}<Button variant="outline" size="sm" onClick={calculateTurbo}>Recalculate</Button></>:turboEstimate?.state==='failed'||estimateError?<><p role="alert" className="text-sm text-destructive">{estimateError||turboEstimate?.message}</p><Button variant="outline" onClick={calculateTurbo}>Retry estimate</Button></>:<p role="status" className="text-sm">{turboEstimate?.message||'Measuring library text…'} {turboEstimate?.books?`${turboEstimate.measured+turboEstimate.missing} / ${turboEstimate.books}`:''}</p>}</div>
+        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type {requiredConfirmation} to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== requiredConfirmation || (resetMode!=='local'&&!retryReset&&(turboEstimate?.state!=='completed'||turboEstimate.model!==selectedModel||!turboEstimate.budget_version))}>{resetMode==='local'?'Reset library':'Start paid regeneration'}</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
       </DialogContent></Dialog>
       {page==='overview' && <><div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
         {stats.map(({label, value, icon: Icon}) => <Card key={label} className="gap-2 py-4"><CardHeader className="flex flex-row items-center justify-between px-5"><CardTitle className="text-sm font-medium text-muted-foreground">{label}</CardTitle><Icon aria-hidden="true" className="size-4 text-muted-foreground" /></CardHeader><CardContent className="px-5"><p className="text-3xl font-semibold tabular-nums">{updated?value:'—'}</p></CardContent></Card>)}
       </div>
       <Card className="gap-4 py-5"><CardHeader className="flex flex-row items-center justify-between gap-2"><CardTitle className="text-lg">Now processing</CardTitle><Button variant="link" onClick={()=>navigate('jobs')}>All jobs<ArrowRight /></Button></CardHeader><CardContent className="divide-y">
-        {activeJobs.map(job=><div key={job.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"><div className="min-w-0 flex-1"><h2 className="font-medium leading-snug">{books.get(job.book_id)?.title || job.book_id}</h2><p className="mt-1 text-sm text-muted-foreground capitalize">{job.kind.replaceAll('_',' ')}{job.generation_device?` · ${job.generation_device}`:''}</p>{job.generation_progress&&<p className="mt-2 break-words text-sm">{job.generation_progress}</p>}</div><Status state={job.state}/><Button variant="secondary" onClick={()=>openInspection({id:job.book_id,title:books.get(job.book_id)?.title||job.book_id})}>Inspect pipeline</Button></div>)}
+        {activeJobs.map(job=><div key={job.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"><div className="min-w-0 flex-1"><h2 className="font-medium leading-snug">{books.get(job.book_id)?.title || job.book_id}</h2><p className="mt-1 text-sm text-muted-foreground capitalize">{job.kind.replaceAll('_',' ')}{job.generation_mode?` · ${modeLabel(job.generation_mode)}`:''}{job.generation_device?` · ${job.generation_device}`:''}</p>{job.generation_progress&&<p className="mt-2 break-words text-sm">{job.generation_progress}</p>}</div><Status state={job.state}/><Button variant="secondary" onClick={()=>openInspection({id:job.book_id,title:books.get(job.book_id)?.title||job.book_id})}>Inspect pipeline</Button></div>)}
         {!activeJobs.length&&<p className="py-4 text-sm text-muted-foreground">{updated?'No jobs are processing right now.':'Loading generation status…'}</p>}
       </CardContent></Card></>}
       {(page==='overview'||page==='settings') && <Card className="gap-3 py-4">
@@ -436,7 +471,7 @@ function App() {
                 const podcastLinks = [...new Set(data.jobs.filter(j => j.book_id === job.book_id).flatMap(j => j.notebook_podcast_urls || []))]
                 return <TableRow key={job.id} className="align-top">
                   <TableCell className="min-w-52 max-w-80 whitespace-normal pl-5 py-4"><div className="font-medium leading-snug">{book?.title || job.book_id}</div><div className="mt-1 text-xs text-muted-foreground">{book?.linkding_url ? 'Linkding · ' + book.authors?.join(', ') : book?.authors?.join(', ')}</div><Button size="sm" variant="ghost" onClick={()=>openInspection({id:job.book_id,title:book?.title||job.book_id})}>Inspect pipeline</Button></TableCell>
-                  <TableCell data-label="Format & status" className="min-w-48 whitespace-normal py-4"><div className="flex flex-wrap items-center gap-2"><span className="text-sm capitalize">{job.kind === "audiobook" && book?.linkding_url ? "read-aloud" : job.kind.replaceAll('_',' ')}</span><Status state={job.state} /></div><p className="mt-1 text-xs text-muted-foreground">Attempt {job.attempt}/{job.max_attempts}{job.generation_device ? ` · ${job.generation_device}` : ''}</p>{job.generation_progress && <p className="mt-1 text-xs">{job.generation_progress}</p>}{job.failure && <p className="mt-1 max-w-72 text-xs text-destructive">{job.failure.message}</p>}{job.not_before && job.state === 'queued' && <p className="mt-1 text-xs text-muted-foreground">Retry after {new Date(job.not_before).toLocaleString()}</p>}</TableCell>
+                  <TableCell data-label="Format & status" className="min-w-48 whitespace-normal py-4"><div className="flex flex-wrap items-center gap-2"><span className="text-sm capitalize">{job.kind === "audiobook" && book?.linkding_url ? "read-aloud" : job.kind.replaceAll('_',' ')}</span><Status state={job.state} /></div><p className="mt-1 text-xs text-muted-foreground">Attempt {job.attempt}/{job.max_attempts}{job.generation_mode?` · ${modeLabel(job.generation_mode)}`:''}{job.generation_device ? ` · ${job.generation_device}` : ''}</p>{job.generation_progress && <p className="mt-1 text-xs">{job.generation_progress}</p>}{job.failure && <p className="mt-1 max-w-72 text-xs text-destructive">{job.failure.message}</p>}{job.not_before && job.state === 'queued' && <p className="mt-1 text-xs text-muted-foreground">Retry after {new Date(job.not_before).toLocaleString()}</p>}</TableCell>
                   <TableCell data-label="Production links" className="min-w-72 max-w-xl whitespace-normal py-4"><div className="flex flex-wrap gap-1.5"><Link href={book?.bookorbit_url}>BookOrbit</Link><Link href={book?.linkding_url}>Linkding</Link><Link href={book?.content_url}>Original article</Link><Link href={book?.notebook_source_url}>Source</Link><Link href={book?.notebook_url || job.notebook_url}>Notebook</Link>{podcastLinks.map((url, i) => <Link key={url} href={url}>{podcastLinks.length > 1 ? `Notebook podcast ${i + 1}` : 'Notebook podcast'}</Link>)}{published.map(item => <Link key={item.id} href={item.url}>{item.target === 'audiobookshelf' ? 'Audiobookshelf' : item.target} · {item.kind.replaceAll('_',' ')}</Link>)}</div>{!book?.notebook_url && <p className="mt-1 text-xs text-muted-foreground">Awaiting source import</p>}</TableCell>
                   <TableCell className="py-4 pr-5"><div className="flex flex-wrap gap-1.5">{job.state === 'failed' && <><Button size="sm" variant="outline" disabled={busy || resetting} onClick={() => mutate(`/jobs/${job.id}/retry`)}>Retry</Button><Button size="sm" variant="ghost" disabled={busy || resetting} onClick={() => mutate(`/jobs/${job.id}/retry?force=true`)}>Force retry</Button></>}{!['completed','cancelled'].includes(job.state) && <Button size="sm" variant="ghost" disabled={busy || resetting || job.cancel_requested} onClick={() => mutate(`/jobs/${job.id}/cancel`)}>{job.cancel_requested ? 'Cancelling' : 'Cancel'}</Button>}{['completed','failed','cancelled'].includes(job.state) && <Button size="sm" variant="outline" disabled={busy || resetting} onClick={() => mutate(`/jobs/${job.id}/regenerate`)}>Regenerate</Button>}</div></TableCell>
                 </TableRow>

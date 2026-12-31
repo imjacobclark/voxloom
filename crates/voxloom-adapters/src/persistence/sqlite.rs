@@ -77,19 +77,19 @@ impl SqliteStore {
             .map_err(be)
     }
 
-    pub async fn content_size(&self, book: &Book) -> Result<Option<u64>, RepoError> {
+    pub async fn content_size(&self, book: &Book) -> Result<Option<(u64, Option<usize>)>, RepoError> {
         let revision = book.content_hash.as_ref().map(ContentHash::as_str).or(book.file_ref.as_deref()).unwrap_or("");
-        let bytes: Option<i64> = sqlx::query_scalar("SELECT bytes FROM content_sizes WHERE source=? AND external_id=? AND revision=?")
+        let measurement: Option<(i64, Option<i64>)> = sqlx::query_as("SELECT bytes, chapter_count FROM content_sizes WHERE source=? AND external_id=? AND revision=?")
             .bind(book.source.as_str()).bind(book.external_id.as_str()).bind(revision)
             .fetch_optional(&self.pool).await.map_err(be)?;
-        Ok(bytes.map(|n| n as u64))
+        Ok(measurement.map(|(bytes, chapters)| (bytes as u64, chapters.map(|n| n as usize))))
     }
 
-    pub async fn record_content_size(&self, book: &Book, bytes: u64) -> Result<(), RepoError> {
+    pub async fn record_content_size(&self, book: &Book, bytes: u64, chapters: usize) -> Result<(), RepoError> {
         let revision = book.content_hash.as_ref().map(ContentHash::as_str).or(book.file_ref.as_deref()).unwrap_or("");
-        sqlx::query("INSERT INTO content_sizes(source, external_id, revision, bytes) VALUES (?,?,?,?)
-                    ON CONFLICT(source, external_id) DO UPDATE SET revision=excluded.revision, bytes=excluded.bytes")
-            .bind(book.source.as_str()).bind(book.external_id.as_str()).bind(revision).bind(bytes as i64)
+        sqlx::query("INSERT INTO content_sizes(source, external_id, revision, bytes, chapter_count) VALUES (?,?,?,?,?)
+                    ON CONFLICT(source, external_id) DO UPDATE SET revision=excluded.revision, bytes=excluded.bytes, chapter_count=excluded.chapter_count")
+            .bind(book.source.as_str()).bind(book.external_id.as_str()).bind(revision).bind(bytes as i64).bind(chapters as i64)
             .execute(&self.pool).await.map_err(be)?;
         Ok(())
     }
@@ -116,9 +116,10 @@ async fn warn_if_sqlite_outdated(pool: &SqlitePool) {
 }
 
 /// Ordered, append-only schema migrations. Never edit an applied entry; add a new one.
-const MIGRATIONS: [(i64, &str); 2] = [
+const MIGRATIONS: [(i64, &str); 3] = [
     (1, include_str!("../../migrations/0001_init.sql")),
     (2, include_str!("../../migrations/0002_content_sizes.sql")),
+    (3, include_str!("../../migrations/0003_content_chapters.sql")),
 ];
 
 async fn migrate(pool: &SqlitePool) -> Result<(), RepoError> {

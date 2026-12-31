@@ -240,6 +240,9 @@ async fn library_reset_requires_explicit_confirmation_and_resumes_once() {
     let (code, _) = call(&router, "POST", "/api/v1/library/reset", Some(json!({"confirmation":"RESET TURBO","turbo":true}))).await;
     assert_eq!(code, StatusCode::CONFLICT);
     assert!(!counter.exists());
+    let (code, _) = call(&router, "POST", "/api/v1/library/reset", Some(json!({"confirmation":"RESET HYBRID","mode":"hybrid"}))).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(!counter.exists());
     let (code, _) = call(
         &router,
         "POST",
