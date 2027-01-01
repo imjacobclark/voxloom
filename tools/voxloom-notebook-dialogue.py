@@ -116,7 +116,7 @@ def relevant_passages(sources, query, budget=14000):
 
 def audit_issues(verdict, context, turn_count):
     """Separate material defects from optional editorial advice."""
-    if not isinstance(verdict.get('passed'), bool) or not isinstance(verdict.get('issues'), list) or not isinstance(verdict.get('evidence'), list):
+    if not isinstance(verdict, dict) or not isinstance(verdict.get('passed'), bool) or not isinstance(verdict.get('issues'), list) or not isinstance(verdict.get('evidence'), list):
         raise ValueError('Editorial audit returned an invalid verdict')
     blocking = []
     advisory = []

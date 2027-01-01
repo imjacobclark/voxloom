@@ -138,6 +138,10 @@ def render(browser, entry, crawl=True):
     except TimeoutException:
         # Some pages leave background requests open. Continue if the document is rendered.
         browser.execute_script("window.stop()")
+    except WebDriverException:
+        if github_repository_url(url):
+            return github_readme(entry)
+        raise
     switch_to_space(browser)
     try:
         if crawl and is_contents_url(browser.current_url):
@@ -148,7 +152,7 @@ def render(browser, entry, crawl=True):
         try:
             return render_document(browser, entry)
         except ExtractionError as error:
-            if error.kind == 'incomplete_repository':
+            if github_repository_url(url) and error.kind in ('incomplete_repository', 'load_timeout', 'access_blocked', 'no_text'):
                 return github_readme(entry)
             raise
     finally:
@@ -156,8 +160,12 @@ def render(browser, entry, crawl=True):
 
 
 def requires_fresh_render(url):
+    return is_contents_url(url) or github_repository_url(url)
+
+
+def github_repository_url(url):
     parsed = urlsplit(url)
-    return is_contents_url(url) or (parsed.hostname == "github.com" and len(parsed.path.strip("/").split("/")) == 2)
+    return parsed.hostname == 'github.com' and bool(re.fullmatch(r'/[\w.-]+/[\w.-]+/?', parsed.path))
 
 
 def is_contents_url(url):
@@ -169,7 +177,7 @@ def is_contents_url(url):
 def github_readme(entry):
     """Retrieve the same repository's public README when Firefox cannot render it."""
     parsed = urlsplit(entry['url'])
-    if parsed.hostname != 'github.com' or not re.fullmatch(r'/[\w.-]+/[\w.-]+/?', parsed.path):
+    if not github_repository_url(entry['url']):
         raise ExtractionError('incomplete_repository', 'GitHub repository URL is not supported')
     endpoint = 'https://api.github.com/repos' + parsed.path.rstrip('/') + '/readme'
     request = Request(endpoint, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'Voxloom source recovery'})
@@ -287,7 +295,9 @@ def render_document(browser, entry):
     browser.execute_script("window.scrollTo(0, 0)")
     time.sleep(1)
     current = urlsplit(browser.current_url)
-    github_repository = current.hostname == 'github.com' and len(current.path.strip('/').split('/')) == 2
+    github_repository = github_repository_url(url)
+    if github_repository and not github_repository_url(browser.current_url):
+        raise ExtractionError('incomplete_repository', 'GitHub redirected away from the repository')
     if github_repository:
         try:
             WebDriverWait(browser, 20).until(lambda driver: driver.execute_script("return Array.from(document.querySelectorAll('#readme article, article.markdown-body')).some(el => el.innerText.trim().length > 40)"))
