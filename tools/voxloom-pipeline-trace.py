@@ -3,8 +3,25 @@ import json
 import os
 import re
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+
+_production = ContextVar('voxloom_production', default=None)
+
+
+@contextmanager
+def production_context(production):
+    token = _production.set(production)
+    try:
+        yield
+    finally:
+        _production.reset(token)
+
+
+def active_production():
+    return _production.get() or {}
 
 
 def timestamp():
@@ -12,8 +29,33 @@ def timestamp():
 
 
 def job_from_episode(name):
+    job = active_production().get('trace_job')
+    if job:
+        try:
+            if str(uuid.UUID(job)) == job:
+                return job
+        except (ValueError, TypeError, AttributeError):
+            pass
     match = re.fullmatch(r'voxloom-([0-9a-f-]{36})(?:-\d+)?', name or '')
     return match.group(1) if match else None
+
+
+def speech_progress(job, completed, total, phase, episode=None):
+    root = os.getenv('VOXLOOM_TRACE_DIR')
+    if not root or not job or not total:
+        return
+    try:
+        if str(uuid.UUID(job)) != job:
+            return
+        directory = Path(root) / job
+        if not directory.is_dir() or directory.is_symlink():
+            return
+        path = directory / 'speech-progress'
+        partial = directory / 'speech-progress.partial'
+        partial.write_text(json.dumps({'completed': completed, 'total': total, 'percent': round(100 * completed / total, 1), 'phase': phase, 'episode': episode}))
+        partial.replace(path)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
 
 
 def model_identity(model):

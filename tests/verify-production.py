@@ -1,5 +1,6 @@
 """Focused offline checks for native production helpers."""
 import importlib.util
+import asyncio
 import base64
 import io
 import json
@@ -54,6 +55,11 @@ with tempfile.TemporaryDirectory() as directory:
         record = json.loads(next((root/job).glob('*.json')).read_text())
         assert record['status'] == 'completed' and record['output'] == 'Actual output' and record['prompt'][0]['content'] == 'fixture'
         assert native_trace.TraceStep('../outside','invalid').path is None
+        with native_trace.production_context({'trace_job':job,'format':'brief'}):
+            assert native_trace.job_from_episode(str(uuid.uuid4())) == job
+            native_trace.speech_progress(job, 2, 4, 'verifying')
+            assert json.loads((root/job/'speech-progress').read_text())['percent'] == 50
+        assert native_trace.job_from_episode(str(uuid.uuid4())) is None
 
 with tempfile.TemporaryDirectory() as directory:
     book = Path(directory) / 'fixture.epub'
@@ -73,6 +79,23 @@ with tempfile.TemporaryDirectory() as directory:
     assert [chapter[2] for chapter in reextracted] == [chapter[2] for chapter in chapters]
 
 turns = [SimpleNamespace(speaker='Alex', dialogue='[thoughtfully] A test.'), SimpleNamespace(speaker='Jamie', dialogue='[invented direction] Another test.')]
+assert sum(dialogue.segment_word_limit('brief',3,i) for i in range(3)) <= 650
+assert dialogue.spoken_words(turns) == 4
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    job = str(uuid.uuid4())
+    (root/job).mkdir()
+    payloads = []
+    def fake_render(url, key, payload, target):
+        payloads.append(payload)
+        target.write_bytes(b'fixture')
+    with patch.dict(sys.modules, {'open_notebook.voxloom_pipeline_trace': native_trace}), patch.dict(os.environ, {'VOXLOOM_TRACE_DIR': str(root), 'VOXLOOM_TURBO_TTS_URL':'http://fixture/v1', 'VOXLOOM_VERIFY_AUDIO':'1'}), patch.object(dialogue, 'render_one', side_effect=fake_render), patch.object(dialogue, 'verify', return_value={'passed': True}):
+        with native_trace.production_context({'trace_job':job,'format':'brief'}):
+            asyncio.run(dialogue.render_dialogue(turns, {'Alex':'af_heart','Jamie':'am_michael'}, {}, root/'episode', str(uuid.uuid4()), turbo=True))
+    assert all(payload['voxloom_job'] == job for payload in payloads)
+    progress = json.loads((root/job/'speech-progress').read_text())
+    assert progress['completed'] == progress['total'] == len(payloads) and progress['percent'] == 100
+    assert progress['phase'] == 'completed'
 groups = list(dialogue.batches(turns, {'Alex':'af_heart', 'Jamie':'am_michael'}))
 assert len(groups) == 1 and 'invented direction' not in groups[0][1]
 assert '<|speaker:1|>' in groups[0][1]

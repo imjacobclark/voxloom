@@ -18,7 +18,7 @@ profile = output / ".firefox-profile"
 profile.mkdir(mode=0o700, exist_ok=True)
 profile.chmod(0o700)
 RETRY_SECONDS = 6 * 60 * 60
-EXTRACTOR_VERSION = 4
+EXTRACTOR_VERSION = 5
 
 # innerText returns text from Firefox's rendered layout, including JavaScript-created
 # content. Keep semantic headings and body blocks, excluding unrelated navigation.
@@ -31,7 +31,9 @@ const visible = element => {
     );
 };
 const candidates = Array.from(document.querySelectorAll('article, main, [role=main], .markdown-body, [data-testid=tweetText], [itemprop=articleBody]')).filter(visible);
-const root = candidates.sort((a, b) => b.innerText.length - a.innerText.length)[0] || document.body;
+const readme = location.hostname === 'github.com' &&
+  Array.from(document.querySelectorAll('#readme article, article.markdown-body')).find(visible);
+const root = readme || candidates.sort((a, b) => b.innerText.length - a.innerText.length)[0] || document.body;
 if (!root) return [];
 const blocks = Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,td,dt,dd'))
   .filter(el => visible(el) && !el.parentElement?.closest('p,li,pre,blockquote,td,dt,dd'))
@@ -162,6 +164,16 @@ def render_document(browser, entry):
             break
     browser.execute_script("window.scrollTo(0, 0)")
     time.sleep(1)
+    current = urlsplit(browser.current_url)
+    github_repository = current.hostname == 'github.com' and len(current.path.strip('/').split('/')) == 2
+    if github_repository:
+        try:
+            WebDriverWait(browser, 20).until(lambda driver: driver.execute_script("return Array.from(document.querySelectorAll('#readme article, article.markdown-body')).some(el => el.innerText.trim().length > 40)"))
+        except TimeoutException:
+            # A repository may genuinely lack a README. Reject the generic
+            # search/navigation shell instead of generating from it.
+            if not browser.execute_script("return Boolean(document.querySelector('#repo-content-pjax-container, [data-testid=repository-container], .repository-content'))"):
+                raise ExtractionError('incomplete_repository', 'GitHub did not render the repository or its README')
     title = entry["title"] or browser.title or url
     if browser.title.strip().lower() in ("just a moment...", "access denied", "attention required! | cloudflare"):
         raise ExtractionError('access_blocked', 'Page requires access verification')

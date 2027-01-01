@@ -15,7 +15,11 @@ def replace(old, new):
 
 replace('from langchain_core.runnables import RunnableConfig', 'from langchain_core.runnables import RunnableConfig\nfrom langchain_core.exceptions import OutputParserException')
 replace('async def generate_outline_node(state:', '''async def _parse_native(model, parser, prompt, native, episode_name, stage):
-    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode, model_identity
+    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode, model_identity, active_production
+    if native and stage == "Podcast outline":
+        from open_notebook.voxloom_dialogue import WORD_LIMITS
+        maximum = WORD_LIMITS.get(active_production().get("format"), WORD_LIMITS["deep_dive"])
+        prompt += f"\\nPlan an episode of at most {maximum} spoken words. Each outline segment should identify distinct substantive points in two or three sentences. Open with the subject, not the capture process. Do not allocate a segment to repeating source limitations or recapping prior segments."
     for attempt in range(3 if native else 1):
         trace = TraceStep(job_from_episode(episode_name) if native else None, stage, model_identity(model), prompt=prompt)
         content = None
@@ -55,12 +59,18 @@ replace('        data = {\n            "briefing": state["briefing"],', '''     
 replace('            "outline": outline,\n            "context": state["content"],', '            "outline": outline,\n            "context": context,')
 replace('            "transcript": transcript,', '            "transcript": transcript[-12:] if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"] else transcript,')
 replace('        result = await _invoke_and_parse(transcript_prompt_rendered)\n        transcript.extend(result.transcript)', '''        if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
-            from open_notebook.voxloom_dialogue import DIRECTION_GUIDANCE
-            transcript_prompt_rendered += "\\n" + DIRECTION_GUIDANCE + " Follow the source chapter order."
+            from open_notebook.voxloom_dialogue import DIRECTION_GUIDANCE, segment_word_limit, spoken_words
+            from open_notebook.voxloom_pipeline_trace import active_production
+            limit = segment_word_limit(active_production().get("format"), len(outline.segments), i)
+            transcript_prompt_rendered += "\\n" + DIRECTION_GUIDANCE + f" Follow the source chapter order. This segment has a maximum of {limit} spoken words including both hosts. Keep the conversation focused on substantive insights, concrete examples and one concise statement of any material uncertainty. Explain necessary terms; remove empty agreement, repetitive caveats and discussion of how the source was captured."
         result = await _invoke_and_parse(transcript_prompt_rendered)
         if "VOXLOOM_NATIVE_PRODUCTION" in state["briefing"]:
             draft = result.model_dump_json()
-            result = await _invoke_and_parse(transcript_prompt_rendered + "\\nReview this draft against the supplied research, remove unsupported claims, improve transitions, preserve natural reactions and expressive cues where appropriate, correct mistakes and return the revised transcript in the original JSON format: " + draft)
+            result = await _invoke_and_parse(transcript_prompt_rendered + "\\nReview this draft against the supplied research, remove unsupported claims, repeated disclaimers, filler and overlapping material, improve transitions, preserve natural reactions and expressive cues where appropriate, correct mistakes and return the revised transcript in the original JSON format. Stay within the segment word limit: " + draft)
+            if spoken_words(result.transcript) > limit:
+                compressed = await _invoke_and_parse(transcript_prompt_rendered + f"\\nThe reviewed script exceeds the {limit}-word budget. Compress it to at most {limit} spoken words, retaining the key facts, relevant counterargument and any essential caveat. Return the original JSON format: " + result.model_dump_json())
+                if spoken_words(compressed.transcript) < spoken_words(result.transcript):
+                    result = compressed
             if i > 0 and result.transcript:
                 from open_notebook.voxloom_dialogue import TRANSITION_MARKER
                 first = result.transcript[0]

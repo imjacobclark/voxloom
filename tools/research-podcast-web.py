@@ -72,6 +72,16 @@ def terms(text):
     return {word for word in re.findall(r"[\w-]+", text.casefold()) if len(word) >= 3 and word not in STOPWORDS}
 
 
+def substantive_evidence(content, topic_terms, repository=None):
+    paragraphs = [part.strip() for part in content.split('\n\n') if len(part.split()) >= 20]
+    if repository:
+        owner, name = repository.casefold().split('/', 1)
+        relevant = [part for part in paragraphs if re.search(r'(?<![\w-])(?:' + re.escape(owner) + '|' + re.escape(name) + r')(?![\w-])', part.casefold())]
+        return sum(len(part.split()) for part in relevant) >= 80
+    relevant = [part for part in paragraphs if len(topic_terms & terms(part)) >= min(2, len(topic_terms))]
+    return sum(len(part.split()) for part in relevant) >= 60
+
+
 def search(browser, query):
     browser.get("https://html.duckduckgo.com/html/?" + urlencode({"q": query}))
     try:
@@ -86,8 +96,12 @@ def main():
     author = ", ".join(a for a in request.get("authors", []) if not re.fullmatch(r"[\w.-]+\.[a-z]{2,}", a, re.I))[:100]
     # Send bibliographic metadata to the search engine, never private chapter text.
     topic = f"{title} {author}".strip()
+    repository_match = re.match(r'^GitHub\s*-\s*([\w.-]+/[\w.-]+)', title, re.I)
+    repository = repository_match.group(1) if repository_match else None
     if request.get('queries'):
         queries = request['queries']
+    elif repository:
+        queries = [f'"{repository}" documentation developer examples', f'"{repository}" discussion limitations accessibility criticism']
     elif request.get("format") == "fiction":
         queries = [topic + " author interview literary analysis", topic + " independent reviews interpretation historical context"]
     else:
@@ -143,7 +157,7 @@ def main():
                     keywords = terms(query if request.get('queries') else title)
                     if keywords and not (keywords & terms(result["title"] + " " + content[:12000])):
                         continue
-                    if len(content) < 350:
+                    if len(content) < 350 or not substantive_evidence(content, keywords, repository):
                         continue
                     found.append({
                         "url": final_url, "title": " ".join((browser.title or result["title"]).split())[:240],

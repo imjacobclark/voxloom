@@ -97,6 +97,23 @@ edit('commands/podcast_commands.py', [
     ('    briefing_suffix: Optional[str] = None\n\n\nclass PodcastGenerationOutput', '    briefing_suffix: Optional[str] = None\n    production: Optional[Dict[str, Any]] = None\n\n\nclass PodcastGenerationOutput'),
     ('            content=input_data.content,\n            audio_file=None,', '            content=input_data.content,\n            production=input_data.production,\n            audio_file=None,'),
     ('        output_dir.mkdir(parents=True, exist_ok=True)\n', '        output_dir.mkdir(parents=True, exist_ok=True)\n        if input_data.production:\n            episode.production = {**input_data.production, "output_directory": episode_dir_name}\n            await episode.save()\n'),
+    ('''        result = await create_podcast(
+            content=input_data.content,
+            briefing=briefing,
+            episode_name=episode_dir_name,
+            output_dir=str(output_dir),
+            speaker_config=speaker_profile.name,
+            episode_profile=episode_profile.name,
+        )''', '''        from open_notebook.voxloom_pipeline_trace import production_context
+        with production_context(input_data.production):
+            result = await create_podcast(
+                content=input_data.content,
+                briefing=briefing,
+                episode_name=episode_dir_name,
+                output_dir=str(output_dir),
+                speaker_config=speaker_profile.name,
+                episode_profile=episode_profile.name,
+            )'''),
     ('        raw_audio_path = result.get("final_output_file_path") if result else None', '''        raw_audio_path = result.get("final_output_file_path") if result else None
         if input_data.production and raw_audio_path and not str(raw_audio_path).startswith("ERROR:"):
             from open_notebook.voxloom_production import finish_audio

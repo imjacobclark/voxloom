@@ -118,6 +118,14 @@ function Status({ state }) {
   return <Badge variant="secondary" className={color}><span aria-hidden="true" className="size-1.5 rounded-full bg-current" />{state.replaceAll('_', ' ')}</Badge>
 }
 
+function FishProgress({job}) {
+  const progress = job.speech_progress
+  const audiobookPercent = job.kind==='audiobook' ? job.generation_progress?.match(/^\s*(\d+(?:\.\d+)?)%/) : null
+  const percent = progress?.percent ?? (audiobookPercent ? Number(audiobookPercent[1]) : job.state==='completed'&&['audiobook','podcast','podcast_series'].includes(job.kind)?100:null)
+  if (percent==null) return null
+  return <div className="mt-3 space-y-1.5"><div className="flex justify-between gap-2 text-xs"><span className="font-medium">Fish speech{progress?` · ${progress.phase}`:''}</span><span className="tabular-nums">{percent.toFixed(1)}%</span></div><progress aria-label="Fish speech generation progress" className="h-2 w-full accent-primary" value={percent} max={100}/>{progress&&<p className="text-xs text-muted-foreground">{progress.completed} of {progress.total} batches completed</p>}</div>
+}
+
 function PipelineInspector({ book, onClose }) {
   const [pipeline, setPipeline] = useState(null)
   const [selected, setSelected] = useState(null)
@@ -159,7 +167,7 @@ function PipelineInspector({ book, onClose }) {
           {!pipeline && <p className="text-sm text-muted-foreground">Loading pipeline…</p>}
           {pipeline?.input&&<div className="rounded-lg border p-3"><div className="flex justify-between gap-2"><span className="font-medium">Content import</span><Status state="completed"/></div><p className="text-xs text-muted-foreground mt-1">{pipeline.input.linkding_url?'Firefox · Linkding':pipeline.paste?'Pasted text · EPUB':'BookOrbit'} </p><div className="flex flex-wrap gap-1 mt-2"><Link href={pipeline.input.bookorbit_url}>BookOrbit</Link><Link href={pipeline.input.linkding_url}>Bookmark</Link><Link href={pipeline.input.notebook_url}>Notebook</Link><Link href={pipeline.input.notebook_source_url}>Source</Link></div></div>}
           {pipeline?.paste&&<div className="rounded-lg border p-3"><h3 className="font-medium">Text intake</h3><Button variant="outline" size="sm" className="mt-2" onClick={()=>setSelected({paste:pipeline.paste.item.id,step:'original'})}>Original pasted text</Button>{pipeline.paste.steps.map(step=><button key={step.id} type="button" onClick={()=>setSelected({paste:pipeline.paste.item.id,step:step.id})} className="mt-2 w-full rounded-md border px-3 py-2 text-left hover:bg-muted"><div className="flex items-center justify-between gap-1"><span className="text-sm">{step.stage}</span><Status state={step.status}/></div></button>)}</div>}
-          {pipeline?.jobs.map(({job,steps}) => <div key={job.id} className="rounded-lg border p-3"><div className="flex items-center justify-between gap-2"><span className="font-medium capitalize">{job.kind.replaceAll('_',' ')}</span><Status state={job.state}/></div>{job.generation_progress&&<p className="text-xs text-muted-foreground mt-1">{job.generation_progress}</p>}{job.failure&&<p className="text-xs text-destructive mt-1">{job.failure.message}</p>}
+          {pipeline?.jobs.map(({job,steps}) => <div key={job.id} className="rounded-lg border p-3"><div className="flex items-center justify-between gap-2"><span className="font-medium capitalize">{job.kind.replaceAll('_',' ')}</span><Status state={job.state}/></div>{job.generation_progress&&<p className="text-xs text-muted-foreground mt-1">{job.generation_progress}</p>}<FishProgress job={job}/>{job.failure&&<p className="text-xs text-destructive mt-1">{job.failure.message}</p>}
             {!steps.length&&<p className="text-xs text-muted-foreground mt-3">No recorded steps for this job yet.</p>}
             {steps.map(step=><button key={step.id} type="button" onClick={()=>setSelected({job:job.id,step:step.id})} className={`mt-2 w-full rounded-md border px-3 py-2 text-left hover:bg-muted ${selected?.step===step.id?'bg-muted border-primary':''}`}><div className="flex flex-wrap items-center justify-between gap-1"><span className="text-sm font-medium">{step.stage}</span><Status state={step.status}/></div><p className="text-xs text-muted-foreground mt-1">{step.model || 'Workflow'} · {step.started_at ? new Date(step.started_at).toLocaleTimeString() : ''}</p></button>)}
           </div>)}

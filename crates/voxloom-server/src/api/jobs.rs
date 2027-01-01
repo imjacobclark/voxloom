@@ -16,6 +16,15 @@ pub struct FailureDto {
     pub retryable: bool,
 }
 
+#[derive(Serialize, Deserialize, ToSchema)]
+pub struct SpeechProgress {
+    pub completed: u64,
+    pub total: u64,
+    pub percent: f64,
+    pub phase: String,
+    pub episode: Option<String>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct JobDto {
     pub id: String,
@@ -32,6 +41,7 @@ pub struct JobDto {
     pub generation_progress: Option<String>,
     pub generation_device: Option<String>,
     pub generation_mode: Option<String>,
+    pub speech_progress: Option<SpeechProgress>,
     pub notebook_url: Option<String>,
     pub notebook_podcast_urls: Vec<String>,
     pub failure: Option<FailureDto>,
@@ -60,6 +70,7 @@ impl From<Job> for JobDto {
             generation_progress: None,
             generation_device: None,
             generation_mode: j.checkpoint.get("generation_mode").map(str::to_owned),
+            speech_progress: None,
             notebook_url: j.checkpoint.get("notebook_url").map(str::to_owned),
             notebook_podcast_urls: j
                 .checkpoint
@@ -97,6 +108,9 @@ impl From<Job> for JobDto {
 pub(crate) async fn with_generation_status(s: &AppState, job: Job) -> JobDto {
     let book_id = job.book_id;
     let mut dto: JobDto = job.into();
+    if let Ok(raw) = tokio::fs::read(voxloom_adapters::pipeline::root(&s.work_dir).join(&dto.id).join("speech-progress")).await {
+        dto.speech_progress = serde_json::from_slice::<SpeechProgress>(&raw).ok().filter(|progress| progress.total > 0 && progress.completed <= progress.total && progress.percent.is_finite() && (0.0..=100.0).contains(&progress.percent));
+    }
     if dto.notebook_url.is_none() {
         if let Some(library) = &s.notebook_library {
             if let Ok(Some(book)) = s.books.get(&book_id).await {

@@ -22,6 +22,24 @@ ALLOWED_DIRECTIONS = {
 }
 STUDIO_VOICES = {'af_heart': 'studio_host_a', 'am_michael': 'studio_host_b'}
 TRANSITION_MARKER = '[voxloom transition]'
+WORD_LIMITS = {'brief': 650, 'deep_dive': 5800, 'technical': 5800, 'chapter_companion': 2800, 'debate': 4200, 'documentary': 6500, 'fiction': 4200}
+
+
+def segment_word_limit(format_name, segments, index):
+    total = WORD_LIMITS.get(format_name, WORD_LIMITS['deep_dive'])
+    if segments <= 1:
+        return total
+    if segments == 2:
+        return total // 2
+    if segments == 3:
+        return int(total * (0.20, 0.55, 0.25)[index])
+    return int(total * (0.12 if index == 0 else 0.18 if index == segments - 1 else 0.70 / (segments - 2)))
+
+
+def spoken_words(transcript):
+    return sum(len(re.sub(r'\[[^]]*\]', '', turn.dialogue).split()) for turn in transcript)
+
+
 DIRECTION_GUIDANCE = (
     'Use Fish Audio performance cues in square brackets at meaningful moments, '
     'placing them immediately before the phrase they affect. Vary the length of turns. '
@@ -163,7 +181,7 @@ def verify(url, key, expected, path):
 
 
 async def render_dialogue(transcript, voices, tts_config, output_dir, episode_name=None, turbo=False):
-    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode
+    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode, speech_progress
     url = (os.getenv('VOXLOOM_TURBO_TTS_URL','') if turbo else tts_config.get('base_url', '')).rstrip('/')
     model = 'fish-audio/s2-pro' if turbo else 'fish_audio_s2_pro'
     if not url:
@@ -177,18 +195,23 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
     report = []
     timeline = []
     voices = {speaker: STUDIO_VOICES.get(voice, voice) for speaker, voice in voices.items()}
-    for index, (voice_ids, input_text, transition) in enumerate(batches(transcript, voices)):
+    job = job_from_episode(episode_name)
+    planned = list(batches(transcript, voices))
+    speech_progress(job, 0, len(planned), 'preparing', episode_name)
+    for index, (voice_ids, input_text, transition) in enumerate(planned):
         payload = {'model': model, 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
         if turbo:
-            payload['voxloom_job'] = job_from_episode(episode_name)
+            payload['voxloom_job'] = job
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
         target = clips / f'{index:05}-{digest}.mp3'
         for attempt in range(3):
-            trace = TraceStep(job_from_episode(episode_name), f'Fish speech batch {index + 1}', 'openrouter/fish-audio/s2-pro' if turbo else model, prompt=input_text, input={'voices': voice_ids, 'attempt': attempt + 1})
+            speech_progress(job, index, len(planned), 'synthesizing' if attempt == 0 else 'retrying', episode_name)
+            trace = TraceStep(job, f'Fish speech batch {index + 1}', 'openrouter/fish-audio/s2-pro' if turbo else model, prompt=input_text, input={'voices': voice_ids, 'attempt': attempt + 1})
             try:
                 if not target.is_file():
                     await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)
                 if os.getenv('VOXLOOM_VERIFY_AUDIO') == '1':
+                    speech_progress(job, index, len(planned), 'verifying', episode_name)
                     qa = await asyncio.to_thread(verify, url, tts_config.get('api_key'), input_text, target)
                     report.append({'clip':target.name, 'attempt':attempt+1, **qa})
                     (Path(output_dir) / 'quality.json').write_text(json.dumps(report, indent=2))
@@ -196,10 +219,12 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
                         target.unlink()
                         raise RuntimeError('Speech verification did not match the expected transcript')
                 trace.finish({'clip': target.name, 'verification': qa if os.getenv('VOXLOOM_VERIFY_AUDIO') == '1' else None})
+                speech_progress(job, index + 1, len(planned), 'completed' if index + 1 == len(planned) else 'synthesizing', episode_name)
                 break
             except (OSError, RuntimeError) as error:
                 trace.fail(error)
                 if attempt == 2:
+                    speech_progress(job, index, len(planned), 'failed', episode_name)
                     raise
                 await asyncio.sleep(5)
         paths.append(target)
