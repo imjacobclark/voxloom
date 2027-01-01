@@ -19,6 +19,8 @@ pub struct PasteRequest {
     turbo: bool,
     mode: Option<String>,
     model: Option<String>,
+    editorial_model: Option<String>,
+    production: Option<crate::reset::ProductionPreferences>,
 }
 
 fn unavailable() -> ApiError {
@@ -86,12 +88,14 @@ pub async fn submit(
             "Title or author is invalid or too long",
         ));
     }
-    let mode = req.mode.or_else(|| req.turbo.then(|| "turbo".into()));
-    let (turbo_epoch, model_id) = if let Some(mode) = &mode {
-        let (epoch, model_id) = s.reset.ensure_intake_mode(&s,mode,req.model.as_deref()).await.map_err(ApiError::bad_request)?;
-        (Some(epoch), model_id)
-    } else { (None, None) };
-    let item = pastes.submit(req.text, title, author, req.outputs, turbo_epoch, mode, model_id).await?;
+    if let Some(production) = &req.production { production.validate().map_err(ApiError::bad_request)?; }
+    let default = s.reset.status().await.mode;
+    let mode = req.mode.or_else(|| req.turbo.then(|| "turbo".into())).or_else(||req.production.as_ref().map(|_|default));
+    let (turbo_epoch, model_id, editorial_id) = if let Some(mode) = &mode {
+        let (epoch, model_id, editorial_id) = s.reset.ensure_intake_mode(&s,mode,req.model.as_deref(), req.editorial_model.as_deref()).await.map_err(ApiError::bad_request)?;
+        (Some(epoch), model_id, editorial_id)
+    } else { (None, None, None) };
+    let item = pastes.submit(req.text, title, author, req.outputs, turbo_epoch, mode, model_id, editorial_id, req.production).await?;
     Ok((StatusCode::ACCEPTED, Json(item.view())))
 }
 

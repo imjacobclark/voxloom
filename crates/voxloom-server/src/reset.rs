@@ -10,6 +10,27 @@ use utoipa::ToSchema;
 use crate::config::{Config, SourceConfig};
 use crate::state::AppState;
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProductionPreferences {
+    pub profile: Option<String>,
+    pub length: Option<String>,
+    pub audience: Option<String>,
+    pub focus: Option<String>,
+}
+
+impl ProductionPreferences {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.profile.as_deref().is_some_and(|p| !matches!(p, "auto" | "brief" | "deep_dive" | "technical" | "documentary" | "fiction" | "debate" | "critique" | "chapter_companion")) ||
+            self.length.as_deref().is_some_and(|p| !matches!(p, "short" | "standard" | "long")) ||
+            self.audience.as_ref().is_some_and(|p| p.chars().count() > 200) ||
+            self.focus.as_ref().is_some_and(|p| p.chars().count() > 1000) {
+            return Err("Invalid production profile, length, audience or focus".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct ResetStatus {
     pub enabled: bool,
@@ -24,6 +45,12 @@ pub struct ResetStatus {
     pub turbo_model_id: Option<String>,
     #[serde(default = "default_turbo_model")]
     pub turbo_model_name: String,
+    #[serde(default = "default_editorial_model")]
+    pub editorial_model_name: String,
+    #[serde(default)]
+    pub editorial_model_id: Option<String>,
+    #[serde(default)]
+    pub production: ProductionPreferences,
     #[serde(default = "initial_turbo_epoch")]
     pub turbo_epoch: String,
 }
@@ -31,7 +58,8 @@ pub struct ResetStatus {
 fn local_mode() -> String {
     "local".into()
 }
-fn default_turbo_model() -> String { "qwen/qwen4-35b-a3b".into() }
+fn default_turbo_model() -> String { "minimax/minimax-m4".into() }
+fn default_editorial_model() -> String { "qwen/qwen4-max".into() }
 fn initial_turbo_epoch() -> String { "initial".into() }
 
 pub fn validate_mode(mode: &str) -> Result<(), String> {
@@ -129,6 +157,9 @@ impl ResetControl {
                 mode: local_mode(),
                 turbo_model_id: None,
                 turbo_model_name: default_turbo_model(),
+                editorial_model_name: default_editorial_model(),
+                editorial_model_id: None,
+                production: ProductionPreferences::default(),
                 turbo_epoch: initial_turbo_epoch(),
             },
             Err(e) => return Err(e.to_string()),
@@ -326,11 +357,12 @@ impl ResetControl {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn configure_turbo(&self, app: &AppState, model: Option<String>, mode: Option<&str>) -> Result<ResetStatus, String> {
+    pub async fn configure_turbo(&self, app: &AppState, model: Option<String>, editorial: Option<String>, mode: Option<&str>, production: Option<ProductionPreferences>) -> Result<ResetStatus, String> {
         let mut status = self.status.lock().await;
-        if !status.turbo_enabled || matches!(status.state.as_str(), "running" | "failed") { return Err("Turbo settings are unavailable during a reset".into()); }
+        if (!status.turbo_enabled && (model.is_some() || editorial.is_some() || mode.is_some_and(|m| m != "local"))) || matches!(status.state.as_str(), "running" | "failed") { return Err("Turbo settings are unavailable during a reset".into()); }
         if let Some(mode) = mode { validate_mode(mode)?; }
         let mut next = status.clone();
+        if let Some(production) = production { production.validate()?; next.production = production; }
         let model = model.or_else(|| (mode.is_some_and(|mode| mode != "local") && next.turbo_model_id.is_none()).then(|| next.turbo_model_name.clone()));
         if let Some(name) = model {
             let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
@@ -339,6 +371,14 @@ impl ResetControl {
             library.verify_turbo_key(self.turbo_key.as_ref().ok_or("Turbo key unavailable")?).await.map_err(|e|e.message)?;
             next.turbo_model_id = Some(library.ensure_turbo_model(&name).await.map_err(|e|e.message)?);
             next.turbo_model_name = name;
+        }
+        if editorial.is_some() || (mode.is_some_and(|mode| mode != "local") && next.editorial_model_id.is_none()) {
+            let name = editorial.unwrap_or_else(|| next.editorial_model_name.clone());
+            let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
+            if !library.turbo_models().await.map_err(|e|e.message)?.iter().any(|candidate|candidate["id"]==name) { return Err("Select an editorial model from the OpenRouter catalogue".into()); }
+            library.verify_turbo_key(self.turbo_key.as_ref().ok_or("Turbo key unavailable")?).await.map_err(|e|e.message)?;
+            next.editorial_model_id = Some(library.ensure_turbo_model(&name).await.map_err(|e|e.message)?);
+            next.editorial_model_name = name;
         }
         if let Some(mode) = mode {
             if next.mode != mode {
@@ -351,33 +391,32 @@ impl ResetControl {
         Ok(next)
     }
 
-    pub async fn ensure_intake_mode(&self, app: &AppState, mode: &str, model: Option<&str>) -> Result<(String, Option<String>), String> {
+    pub async fn ensure_intake_mode(&self, app: &AppState, mode: &str, model: Option<&str>, editorial: Option<&str>) -> Result<(String, Option<String>, Option<String>), String> {
         validate_mode(mode)?;
         let status = self.status().await;
-        if mode == "local" { return Ok((status.turbo_epoch, None)); }
+        if mode == "local" { return Ok((status.turbo_epoch, None, None)); }
         if !status.turbo_enabled { return Err("Turbo Mode is unavailable".into()); }
-        if let Some(name) = model {
-            let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
-            if !library.turbo_models().await.map_err(|e| e.message)?.iter().any(|candidate| candidate["id"] == name) {
-                return Err("Select a text model from the OpenRouter catalogue".into());
+        let library = app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?;
+        let models = library.turbo_models().await.map_err(|e| e.message)?;
+        let research_name = model.unwrap_or(&status.turbo_model_name);
+        let editorial_name = editorial.unwrap_or(&status.editorial_model_name);
+        for name in [research_name, editorial_name] {
+            if !models.iter().any(|candidate| candidate["id"] == name) {
+                return Err("Select text models from the OpenRouter catalogue".into());
             }
-            library.verify_turbo_key(self.turbo_key.as_ref().ok_or("Turbo key unavailable")?).await.map_err(|e| e.message)?;
-            let id = library.ensure_turbo_model(name).await.map_err(|e| e.message)?;
-            return Ok((status.turbo_epoch, Some(id)));
         }
-        if status.turbo_model_id.is_none() {
-            let configured = self.configure_turbo(app,Some(status.turbo_model_name),None).await?;
-            return Ok((configured.turbo_epoch, None));
-        }
-        Ok((status.turbo_epoch, None))
+        library.verify_turbo_key(self.turbo_key.as_ref().ok_or("Turbo key unavailable")?).await.map_err(|e| e.message)?;
+        let research_id = library.ensure_turbo_model(research_name).await.map_err(|e| e.message)?;
+        let editorial_id = library.ensure_turbo_model(editorial_name).await.map_err(|e| e.message)?;
+        Ok((status.turbo_epoch, Some(research_id), Some(editorial_id)))
     }
 
-    pub async fn record_bookmark_mode(&self, bookmark: u64, epoch: &str, mode: &str, model_id: Option<String>) -> Result<(), String> {
+    pub async fn record_bookmark_mode(&self, bookmark: u64, epoch: &str, mode: &str, model_id: Option<String>, editorial_id: Option<String>, production: Option<ProductionPreferences>) -> Result<(), String> {
         let directory = self.path.with_file_name("turbo-intake");
         tokio::fs::create_dir_all(&directory).await.map_err(|e|e.to_string())?;
         let path = directory.join(format!("linkding-{bookmark}.json"));
         let partial = directory.join(format!("linkding-{bookmark}-{}.partial",uuid::Uuid::new_v4()));
-        tokio::fs::write(&partial,serde_json::to_vec(&json!({"epoch":epoch,"mode":mode,"model_id":model_id})).map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?;
+        tokio::fs::write(&partial,serde_json::to_vec(&json!({"epoch":epoch,"mode":mode,"model_id":model_id,"editorial_model_id":editorial_id,"production":production})).map_err(|e|e.to_string())?).await.map_err(|e|e.to_string())?;
         tokio::fs::rename(partial,path).await.map_err(|e|e.to_string())
     }
 
@@ -386,7 +425,10 @@ impl ResetControl {
         app: AppState,
         calculate: bool,
     ) -> crate::turbo::Estimate {
-        let model = self.status().await.turbo_model_name;
+        let settings = self.status().await;
+        let model = settings.turbo_model_name;
+        let editorial = settings.editorial_model_name;
+        let production = settings.production;
         let mut estimate = self.estimate.lock().await;
         if calculate && estimate.state != "running" && self.turbo_key.is_some() {
             *estimate = crate::turbo::Estimate {
@@ -397,7 +439,7 @@ impl ResetControl {
             let control = self.clone();
             let scratch = self.path.with_file_name("turbo-estimate");
             tokio::spawn(async move {
-                if let Err(error) = crate::turbo::calculate(&app, &scratch, &control.estimate, &model).await
+                if let Err(error) = crate::turbo::calculate(&app, &scratch, &control.estimate, &model, &editorial, &production).await
                 {
                     let mut estimate = control.estimate.lock().await;
                     estimate.state = "failed".into();
@@ -441,7 +483,7 @@ impl ResetControl {
                 .as_ref()
                 .ok_or("Notebook library is unavailable")?;
             let estimate = self.estimate.lock().await;
-            if status.state != "failed" && (estimate.state != "completed" || estimate.model != status.turbo_model_name || estimate.budget_version == 0) {
+            if status.state != "failed" && (estimate.state != "completed" || estimate.model != status.turbo_model_name || estimate.budget_version < 2 || estimate.editorial_model != status.editorial_model_name || estimate.profile != status.production.profile || estimate.length != status.production.length) {
                 return Err("Calculate the library estimate before starting Turbo Mode".into());
             }
             drop(estimate);
@@ -450,6 +492,9 @@ impl ResetControl {
         } else {
             status.turbo_model_id.clone()
         };
+        let editorial_model_id = if mode != "local" {
+            Some(app.notebook_library.as_ref().ok_or("Notebook library is unavailable")?.ensure_turbo_model(&status.editorial_model_name).await.map_err(|e| e.message)?)
+        } else { status.editorial_model_id.clone() };
         let run_id = if status.state == "failed" {
             status.run_id.clone().ok_or("Missing reset identifier")?
         } else {
@@ -464,6 +509,9 @@ impl ResetControl {
             mode: mode.into(),
             turbo_model_id,
             turbo_model_name: status.turbo_model_name.clone(),
+            editorial_model_id,
+            editorial_model_name: status.editorial_model_name.clone(),
+            production: status.production.clone(),
             turbo_epoch: uuid::Uuid::new_v4().to_string(),
         };
         self.save(&next).await?;

@@ -41,6 +41,15 @@ def normalize(text):
     return ' '.join(text.split())
 
 
+def normalize_heading(text):
+    # Some book covers and headings use a separate span for every letter.
+    # Join typographic letter spacing only in headings, preserving body text.
+    text = re.sub(r'\[break\]', ' ', text, flags=re.I)
+    text = re.sub(r'(?<![A-Za-z])(?:[A-Z]\s+){2,}[A-Z](?![A-Za-z])',
+                  lambda match: re.sub(r'\s+', '', match.group()), text)
+    return normalize(text)
+
+
 def document_blocks(root):
     blocks, anchors = [], {}
     body = next((e for e in root.iter() if tag(e) == 'body'), root)
@@ -59,6 +68,8 @@ def document_blocks(root):
                     anchors[child.attrib['id']] = len(blocks)
             text = normalize(''.join(element.itertext())) if tag(element) != 'pre' else ''.join(element.itertext()).strip()
             if text:
+                if tag(element) in {'h1', 'h2', 'h3', 'h4', 'h5', 'h6'}:
+                    text = normalize_heading(text)
                 blocks.append((tag(element), text))
             return
         if element.text and element.text.strip():
@@ -171,6 +182,7 @@ def extract(epub):
         for i, start in enumerate(ordered):
             end = ordered[i + 1] if i + 1 < len(ordered) else len(all_blocks)
             title, anchor = boundaries[start]
+            title = normalize_heading(title)
             text = '\n\n'.join(value for _, value in all_blocks[start:end]).strip()
             if text:
                 result.append((title, anchor, text))

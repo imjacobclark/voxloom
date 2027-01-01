@@ -41,6 +41,21 @@ def write_epub(article, source, destination):
         "EPUB/content.xhtml": f'<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{title}</title></head><body>{body}</body></html>',
         "EPUB/nav.xhtml": f'<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><head><title>Contents</title></head><body><nav epub:type="toc"><h1>Contents</h1><ol><li><a href="content.xhtml">{title}</a></li></ol></nav></body></html>',
     }
+    sections = ET.fromstring(f'<body>{body}</body>').findall('section')
+    if sections and all(section.get('data-voxloom-chapter') for section in sections):
+        items, spine, navigation = [], [], []
+        del files['EPUB/content.xhtml']
+        for index, section in enumerate(sections, 1):
+            chapter = html.escape(section.get('data-voxloom-chapter'))
+            chapter_url = html.escape(section.get('data-source', ''))
+            filename = f'chapter-{index}.xhtml'
+            contents = ''.join(ET.tostring(child, encoding='unicode') for child in section)
+            files[f'EPUB/{filename}'] = f'<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><head><title>{chapter}</title><meta name="source" content="{chapter_url}"/></head><body>{contents}</body></html>'
+            items.append(f'<item id="chapter-{index}" href="{filename}" media-type="application/xhtml+xml"/>')
+            spine.append(f'<itemref idref="chapter-{index}"/>')
+            navigation.append(f'<li><a href="{filename}">{chapter}</a></li>')
+        files['EPUB/package.opf'] = files['EPUB/package.opf'].replace('<item id="content" href="content.xhtml" media-type="application/xhtml+xml"/>', ''.join(items)).replace('<itemref idref="content"/>', ''.join(spine))
+        files['EPUB/nav.xhtml'] = files['EPUB/nav.xhtml'].replace(f'<li><a href="content.xhtml">{title}</a></li>', ''.join(navigation))
     temporary = destination.with_suffix(".epub.partial")
     with zipfile.ZipFile(temporary, "w") as archive:
         archive.writestr(zipfile.ZipInfo("mimetype"), "application/epub+zip", compress_type=zipfile.ZIP_STORED)
@@ -130,9 +145,15 @@ def owns_book(detail, bookmark):
 
 def epub_body(path):
     with zipfile.ZipFile(path) as package:
-        tree = ET.fromstring(package.read('EPUB/content.xhtml'))
-        body = tree.find('{http://www.w3.org/1999/xhtml}body')
-        return ' '.join(' '.join(body.itertext()).split())
+        opf = ET.fromstring(package.read('EPUB/package.opf'))
+        ns = {'opf': 'http://www.idpf.org/2007/opf'}
+        hrefs = {item.get('id'): item.get('href') for item in opf.findall('opf:manifest/opf:item', ns)}
+        texts = []
+        for ref in opf.findall('opf:spine/opf:itemref', ns):
+            tree = ET.fromstring(package.read('EPUB/' + hrefs[ref.get('idref')]))
+            body = tree.find('{http://www.w3.org/1999/xhtml}body')
+            texts.extend(body.itertext())
+        return ' '.join(' '.join(texts).split())
 
 
 def main():

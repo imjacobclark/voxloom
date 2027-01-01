@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urldefrag
 
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException, WebDriverException
@@ -18,7 +18,7 @@ profile = output / ".firefox-profile"
 profile.mkdir(mode=0o700, exist_ok=True)
 profile.chmod(0o700)
 RETRY_SECONDS = 6 * 60 * 60
-EXTRACTOR_VERSION = 5
+EXTRACTOR_VERSION = 6
 
 # innerText returns text from Firefox's rendered layout, including JavaScript-created
 # content. Keep semantic headings and body blocks, excluding unrelated navigation.
@@ -125,7 +125,7 @@ def switch_to_space(browser):
         raise ExtractionError('load_timeout', 'Hugging Face Space did not expose its rendered app') from error
 
 
-def render(browser, entry):
+def render(browser, entry, crawl=True):
     url = entry["url"]
     if urlsplit(url).scheme not in ("http", "https"):
         raise ValueError("Only HTTP(S) bookmarks can be rendered")
@@ -136,9 +136,69 @@ def render(browser, entry):
         browser.execute_script("window.stop()")
     switch_to_space(browser)
     try:
+        if crawl and is_contents_url(browser.current_url):
+            WebDriverWait(browser, 45).until(lambda driver: driver.execute_script(
+                "return document.readyState !== 'loading' && document.querySelectorAll('a[href]').length > 0"
+            ))
+            return render_contents(browser, entry)
         return render_document(browser, entry)
     finally:
         browser.switch_to.default_content()
+
+
+def requires_fresh_render(url):
+    parsed = urlsplit(url)
+    return is_contents_url(url) or (parsed.hostname == "github.com" and len(parsed.path.strip("/").split("/")) == 2)
+
+
+def is_contents_url(url):
+    return urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1].lower() in {
+        'toc', 'contents', 'table-of-contents', 'toc.html', 'contents.html'
+    }
+
+
+def render_contents(browser, entry):
+    """Follow the ordered, same-work chapter links of an explicit index."""
+    origin = urlsplit(browser.current_url)
+    prefix = origin.path.rstrip('/').rsplit('/', 1)[0] + '/'
+    anchors = browser.execute_script("""
+        return Array.from(document.querySelectorAll('a[href]'))
+          .filter(a => a.getClientRects().length && !a.closest('nav, footer, aside, header'))
+          .map(a => ({url:a.href,title:a.innerText.trim()}));
+    """)
+    chapters = {}
+    for anchor in anchors:
+        url = urldefrag(anchor['url']).url
+        target = urlsplit(url)
+        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+            continue
+        if not target.path.startswith(prefix) or target.path == origin.path or not anchor['title']:
+            continue
+        if target.path == prefix or is_contents_url(url) or target.path.endswith(('.pdf', '.zip', '.epub')):
+            continue
+        chapters.setdefault(url, anchor['title'])
+    if not chapters or len(chapters) > 60:
+        raise ExtractionError('incomplete_contents', 'Contents page has no bounded chapter list (maximum 60)')
+    deadline = time.monotonic() + 3600
+    maximum = int(os.getenv('VOXLOOM_MAX_TEXT_BYTES', '100000000'))
+    sections = []
+    total = 0
+    for url, title in chapters.items():
+        if time.monotonic() >= deadline:
+            raise ExtractionError('incomplete_contents', 'Chapter crawl exceeded one hour')
+        document = render(browser, {'url': url, 'title': title}, crawl=False)
+        final = urlsplit(browser.current_url)
+        if (final.scheme, final.netloc) != (origin.scheme, origin.netloc) or not final.path.startswith(prefix):
+            raise ExtractionError('incomplete_contents', 'Chapter redirected outside the work')
+        body = document.split('<body>', 1)[1].split('</body>', 1)[0]
+        if len(body.split()) < 80 or 'only available in the' in body.lower():
+            raise ExtractionError('incomplete_contents', f'Chapter unavailable or insufficient text: {title}')
+        total += len(body.encode())
+        if total > maximum:
+            raise ExtractionError('incomplete_contents', 'Chapter crawl exceeded the text budget')
+        sections.append(f'<section data-voxloom-chapter="{html.escape(title)}" data-source="{html.escape(url)}">{body}</section>')
+    title = html.escape(entry['title'])
+    return f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title></head><body>{"".join(sections)}</body></html>'
 
 
 def render_document(browser, entry):
@@ -177,6 +237,8 @@ def render_document(browser, entry):
     title = entry["title"] or browser.title or url
     if browser.title.strip().lower() in ("just a moment...", "access denied", "attention required! | cloudflare"):
         raise ExtractionError('access_blocked', 'Page requires access verification')
+    if github_repository and not browser.execute_script("return Array.from(document.querySelectorAll('#readme article, article.markdown-body')).some(el => el.innerText.trim().length > 40)"):
+        raise ExtractionError('incomplete_repository', 'GitHub repository has no substantive rendered README')
     blocks = visible_transcript(browser) or browser.execute_script(EXTRACT)
     rendered = []
     substantive = []
@@ -204,7 +266,7 @@ def main():
         old = cached.get(entry["id"], {})
         request = requested.get(str(entry["id"]), {})
         retry = request.get('nonce') and request.get('nonce') not in (old.get('request_nonce'), failures.get(str(entry['id']), {}).get('request_nonce'))
-        if old.get('url') == entry['url'] and old.get('title') == entry['title'] and (output / entry["file"]).is_file() and not (retry and (request.get('action') == 'refresh' or str(entry['id']) in failures)):
+        if (old.get("extractor_version") == EXTRACTOR_VERSION or not requires_fresh_render(entry["url"])) and old.get('url') == entry['url'] and old.get('title') == entry['title'] and (output / entry["file"]).is_file() and not (retry and (request.get('action') == 'refresh' or str(entry['id']) in failures)):
             manifest[entry["id"]] = {**entry, 'render_hash': content_hash(output / entry['file']), 'request_nonce': old.get('request_nonce')}
         else:
             if old and (output / old.get('file', '')).is_file():

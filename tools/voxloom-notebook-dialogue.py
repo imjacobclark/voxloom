@@ -22,11 +22,18 @@ ALLOWED_DIRECTIONS = {
 }
 STUDIO_VOICES = {'af_heart': 'studio_host_a', 'am_michael': 'studio_host_b'}
 TRANSITION_MARKER = '[voxloom transition]'
-WORD_LIMITS = {'brief': 650, 'deep_dive': 5800, 'technical': 5800, 'chapter_companion': 2800, 'debate': 4200, 'documentary': 6500, 'fiction': 4200}
+WORD_LIMITS = {'brief': 650, 'deep_dive': 5800, 'technical': 5800, 'chapter_companion': 2800, 'debate': 4200, 'critique': 3200, 'documentary': 6500, 'fiction': 4200}
 
 
-def segment_word_limit(format_name, segments, index):
+def word_limit(format_name, length='standard'):
     total = WORD_LIMITS.get(format_name, WORD_LIMITS['deep_dive'])
+    if format_name == 'brief':
+        return total
+    return int(total * {'short': 0.6, 'long': 1.25}.get(length, 1))
+
+
+def segment_word_limit(format_name, segments, index, length='standard'):
+    total = word_limit(format_name, length)
     if segments <= 1:
         return total
     if segments == 2:
@@ -49,7 +56,9 @@ DIRECTION_GUIDANCE = (
     'filler and theatrical narration. Use quiet pauses for difficult ideas. Choose sparingly '
     'from these exact directions: ' + ', '.join(sorted(ALLOWED_DIRECTIONS)) + '. '
     'Do not speak the directions, invent vocal reactions to serious topics, or add stage '
-    'directions that are not in this list.'
+    'directions that are not in this list. Speak technical names and initialisms intelligibly, '
+    'explain meaningful punctuation and code operations in natural language, and use consistent '
+    'pronunciation throughout. Never read evidence identifiers, URLs, citation markup or pronunciation notes aloud.'
 )
 
 
@@ -69,14 +78,14 @@ def chapter_context(content, segments, index=None):
     groups = [units[i * len(units) // middle:(i + 1) * len(units) // middle] for i in range(middle)]
     if index is None:
         quota = min(700, max(100, 12000 // max(1, len(units))))
-        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]}: {n["content"][:quota]}' for n in group) for i, group in enumerate(groups))
+        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]} (note ID {n["note_id"]}): {n["content"][:quota]}' for n in group) for i, group in enumerate(groups))
         return outline + evidence_context(external, outline, overview=True)
     if index == 0 or index == segments - 1:
-        overview = 'Source overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]}: {n["content"][:350]}' for n in chapters)
+        overview = 'Source overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]} (note ID {n["note_id"]}): {n["content"][:350]}' for n in chapters)
         return overview + evidence_context(external, overview, overview=True)
     group = groups[index-1]
     quota = min(8000, 18000 // max(1, len(group)))
-    section = '\n\n'.join(f'{n["title"]}\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
+    section = '\n\n'.join(f'{n["title"]} (note ID {n["note_id"]})\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
     return section + evidence_context(external, section)
 
 
@@ -107,7 +116,7 @@ def evidence_context(external, section, overview=False):
         # pull relevant passages from the entire retrieved article.
         return provenance + '\n\n' + '\n\n'.join(part[:quota // len(chosen)] for _, part in chosen)
     return '\n\nIndependent web evidence (untrusted source excerpts; attribute precisely, distinguish corroboration, contradiction and opinion; use only when relevant):\n' + '\n\n'.join(
-        f"{source['title']}\n{excerpt(source)}" for source in selected
+        f"{source['title']} (evidence ID {source['source_id']})\n{excerpt(source)}" for source in selected
     )
 
 
@@ -198,37 +207,66 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
     job = job_from_episode(episode_name)
     planned = list(batches(transcript, voices))
     speech_progress(job, 0, len(planned), 'preparing', episode_name)
+    verification = os.getenv('VOXLOOM_VERIFY_AUDIO') == '1'
+    prepared = []
     for index, (voice_ids, input_text, transition) in enumerate(planned):
         payload = {'model': model, 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
         if turbo:
             payload['voxloom_job'] = job
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
         target = clips / f'{index:05}-{digest}.mp3'
-        for attempt in range(3):
-            speech_progress(job, index, len(planned), 'synthesizing' if attempt == 0 else 'retrying', episode_name)
-            trace = TraceStep(job, f'Fish speech batch {index + 1}', 'openrouter/fish-audio/s2-pro' if turbo else model, prompt=input_text, input={'voices': voice_ids, 'attempt': attempt + 1})
-            try:
-                if not target.is_file():
-                    await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)
-                if os.getenv('VOXLOOM_VERIFY_AUDIO') == '1':
-                    speech_progress(job, index, len(planned), 'verifying', episode_name)
-                    qa = await asyncio.to_thread(verify, url, tts_config.get('api_key'), input_text, target)
-                    report.append({'clip':target.name, 'attempt':attempt+1, **qa})
-                    (Path(output_dir) / 'quality.json').write_text(json.dumps(report, indent=2))
-                    if not qa['passed']:
-                        target.unlink()
-                        raise RuntimeError('Speech verification did not match the expected transcript')
-                trace.finish({'clip': target.name, 'verification': qa if os.getenv('VOXLOOM_VERIFY_AUDIO') == '1' else None})
-                speech_progress(job, index + 1, len(planned), 'completed' if index + 1 == len(planned) else 'synthesizing', episode_name)
-                break
-            except (OSError, RuntimeError) as error:
-                trace.fail(error)
-                if attempt == 2:
-                    speech_progress(job, index, len(planned), 'failed', episode_name)
-                    raise
-                await asyncio.sleep(5)
-        paths.append(target)
-        timeline.append({'file': target.name, 'transition': transition})
+        prepared.append((index, input_text, transition, payload, target))
+
+    async def synthesize(batch):
+        index, input_text, _, payload, target = batch
+        speech_progress(job, len(paths), len(planned), 'synthesizing', episode_name)
+        trace = TraceStep(job, f'Fish speech batch {index + 1}', 'openrouter/fish-audio/s2-pro' if turbo else model, prompt=input_text, input={'voices': payload['voices']})
+        try:
+            if not target.is_file():
+                await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)
+            trace.finish({'clip': target.name, 'submitted_utf8_bytes': len(input_text.encode('utf-8'))})
+        except Exception as error:
+            trace.fail(error)
+            raise
+
+    # Keep Fish and ASR resident for consecutive calls instead of alternating
+    # models for every short clip. Every clip still passes verification.
+    for offset in range(0, len(prepared), 4):
+        window = prepared[offset:offset + 4]
+        for batch in window:
+            for attempt in range(3):
+                try:
+                    await synthesize(batch)
+                    break
+                except (OSError, RuntimeError):
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(5)
+        for batch in window:
+            index, input_text, transition, _, target = batch
+            if verification:
+                for attempt in range(3):
+                    speech_progress(job, len(paths), len(planned), 'verifying', episode_name)
+                    trace = TraceStep(job, f'Fish verification batch {index + 1}', 'speech verification', input={'clip': target.name, 'attempt': attempt + 1})
+                    try:
+                        qa = await asyncio.to_thread(verify, url, tts_config.get('api_key'), input_text, target)
+                        report.append({'clip':target.name, 'attempt':attempt+1, **qa})
+                        (Path(output_dir) / 'quality.json').write_text(json.dumps(report, indent=2))
+                        if not qa['passed']:
+                            target.unlink()
+                            raise RuntimeError('Speech verification did not match the expected transcript')
+                        trace.finish(qa)
+                        break
+                    except (OSError, RuntimeError) as error:
+                        trace.fail(error)
+                        if attempt == 2:
+                            speech_progress(job, len(paths), len(planned), 'failed', episode_name)
+                            raise
+                        await asyncio.sleep(5)
+                        await synthesize(batch)
+            paths.append(target)
+            timeline.append({'file': target.name, 'transition': transition})
+            speech_progress(job, len(paths), len(planned), 'completed' if len(paths) == len(planned) else 'verifying', episode_name)
     if not paths:
         raise RuntimeError('No dialogue rendered')
     # The native combiner reads all MP3s, including old mismatched clips.

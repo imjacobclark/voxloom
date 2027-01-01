@@ -42,43 +42,56 @@ function ModeSelect({value,onChange,defaultMode,disabled=false,label='Generation
   const effective = value||defaultMode||'local'
   return <div className="space-y-1.5"><label className="block space-y-1 text-sm font-medium">{label}<select className="block h-10 w-full max-w-80 rounded-md border bg-background px-3 text-sm" value={value} onChange={e=>onChange(e.target.value)} disabled={disabled}>{defaultMode&&<option value="">Library default · {modeLabel(defaultMode)}</option>}{generationModes.map(mode=><option key={mode.value} value={mode.value}>{mode.label}</option>)}</select></label><p className="text-sm text-muted-foreground">{generationModes.find(mode=>mode.value===effective)?.description}</p></div>
 }
-function IntakeMode({mode,setMode,model,setModel,defaultMode,defaultModel,models,estimate,text,outputs,title=''}) {
+const profiles = [['auto','Automatic'],['brief','Brief'],['deep_dive','Deep dive'],['technical','Technical'],['critique','Critique'],['debate','Debate'],['documentary','Documentary'],['chapter_companion','Chapter companion'],['fiction','Fiction']]
+function ProductionOptions({value, onChange, defaults, inherited=false}) {
+  const set=(key,field)=>onChange({...value,[key]:field||null})
+  return <div className="grid gap-3 sm:grid-cols-2"><label className="space-y-1 text-sm font-medium">Podcast profile<select className="block h-10 w-full rounded-md border bg-background px-3 text-sm" value={value.profile||''} onChange={e=>set('profile',e.target.value)}>{inherited&&<option value="">Library default · {defaults?.profile||'auto'}</option>}{profiles.map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label><label className="space-y-1 text-sm font-medium">Length<select className="block h-10 w-full rounded-md border bg-background px-3 text-sm" value={value.length||''} onChange={e=>set('length',e.target.value)}>{inherited&&<option value="">Library default · {defaults?.length||'standard'}</option>}<option value="short">Short</option><option value="standard">Standard</option><option value="long">Extended</option></select></label><label className="space-y-1 text-sm font-medium">Audience<Input maxLength={200} value={value.audience||''} placeholder={defaults?.audience||'Curious informed listeners'} onChange={e=>set('audience',e.target.value)}/></label><label className="space-y-1 text-sm font-medium">Editorial focus<Input maxLength={1000} value={value.focus||''} placeholder={defaults?.focus||'Source-grounded insights'} onChange={e=>set('focus',e.target.value)}/></label></div>
+}
+function ProductionSettings({defaults,onSave,busy}) {
+  const [value,setValue]=useState({profile:defaults?.profile||'auto',length:defaults?.length||'standard',audience:defaults?.audience||'',focus:defaults?.focus||''})
+  return <Card><CardHeader><CardTitle>Podcast editorial defaults</CardTitle></CardHeader><CardContent className="space-y-3"><ProductionOptions value={value} onChange={setValue}/><Button disabled={busy} onClick={()=>onSave(value)}>Save editorial defaults</Button></CardContent></Card>
+}
+
+function IntakeMode({mode,setMode,model,setModel,editorial,setEditorial,defaultMode,defaultModel,defaultEditorial,models,estimate,text,outputs,title=''}) {
   const effectiveMode = mode||defaultMode
   const selected = models.find(candidate=>candidate.id===(model||defaultModel))
+  const selectedEditorial = models.find(candidate=>candidate.id===(editorial||defaultEditorial))
   const bytes = text==null?null:new TextEncoder().encode(text).length
   const audio = outputs==='both'||outputs==='audiobook'
   const podcast = outputs==='both'||outputs==='podcast'
   const tokens = (bytes||0)/3.5
   const input = (selected?.input_per_million||0)/1e6
   const output = (selected?.output_per_million||0)/1e6
+  const editorialInput = (selectedEditorial?.input_per_million||0)/1e6
+  const editorialOutput = (selectedEditorial?.output_per_million||0)/1e6
   const speech = (estimate?.speech_per_million_bytes||0)/1e6
-  const [lowMinutes, highMinutes, segments] = /lean|programming|proof|mathemat|calculus|transformer|rust|software|engineering|type theory|computer|algorithm/i.test(title)?[20,40,9]:/novel|stories|fiction/i.test(title)?[20,30,7]:/history|memoir|biography/i.test(title)?[25,45,9]:[3,5,3]
+  const [lowMinutes, highMinutes, segments] = /lean|programming|proof|mathemat|calculus|transformer|rust|software|engineering|type theory|computer|algorithm/i.test(title)?[20,40,9]:/novel|stories|fiction/i.test(title)?[20,30,7]:/history|memoir|biography/i.test(title)?[25,45,9]:bytes>=12000?[25,40,8]:[3,5,3]
   const podcastFactor = podcast?segments/8:0
-  const language = [(tokens*1.3+podcastFactor*25000)*input+(tokens*.12+podcastFactor*10000)*output,(tokens*3+podcastFactor*100000)*input+(tokens*.5+podcastFactor*35000)*output]
+  const language = [tokens*1.3*input+tokens*.12*output+podcastFactor*(25000*editorialInput+10000*editorialOutput),tokens*3*input+tokens*.5*output+podcastFactor*(100000*editorialInput+35000*editorialOutput)]
   const cost = effectiveMode==='local'?[0,0]:effectiveMode==='hybrid'?language:language.map((amount,index)=>amount+((audio?bytes:0)+(podcast?(index?highMinutes*1050:lowMinutes*750):0))*speech)
-  return <div className="mt-3 space-y-3 rounded-lg border p-3"><ModeSelect value={mode} onChange={setMode} defaultMode={defaultMode}/>{effectiveMode!=='local'&&<label className="block space-y-1 text-sm font-medium">Language model<select className="block h-10 w-full rounded-md border bg-background px-3 text-sm" value={model} onChange={e=>setModel(e.target.value)}><option value="">Library default · {defaultModel}</option>{models.map(candidate=><option value={candidate.id} key={candidate.id}>{candidate.name} · {dollar(candidate.input_per_million)} / {dollar(candidate.output_per_million)} per 1M</option>)}</select></label>}{effectiveMode==='local'?<p className="text-sm font-medium">$0.00 OpenRouter charges</p>:bytes==null?<p className="text-xs text-muted-foreground">Cost depends on extracted page length. {effectiveMode==='turbo'&&estimate?.speech_per_million_bytes?`Fish speech costs ${currency(estimate.speech_per_million_bytes)} per million UTF-8 bytes.`:''}</p>:selected&&bytes>0&&(effectiveMode==='hybrid'||speech>0)?<p className="text-sm font-medium">Estimated OpenRouter cost {costRange(cost)}</p>:null}</div>
+  return <div className="mt-3 space-y-3 rounded-lg border p-3"><ModeSelect value={mode} onChange={setMode} defaultMode={defaultMode}/>{effectiveMode!=='local'&&<label className="block space-y-1 text-sm font-medium">Research model<select className="block h-10 w-full rounded-md border bg-background px-3 text-sm" value={model} onChange={e=>setModel(e.target.value)}><option value="">Library default · {defaultModel}</option>{models.map(candidate=><option value={candidate.id} key={candidate.id}>{candidate.name} · {dollar(candidate.input_per_million)} / {dollar(candidate.output_per_million)} per 1M</option>)}</select></label>}{effectiveMode!=='local'&&<label className="block space-y-1 text-sm font-medium">Editorial model<select className="block h-10 w-full rounded-md border bg-background px-3 text-sm" value={editorial} onChange={e=>setEditorial(e.target.value)}><option value="">Library default · {defaultEditorial}</option>{models.map(candidate=><option value={candidate.id} key={candidate.id}>{candidate.name} · {dollar(candidate.input_per_million)} / {dollar(candidate.output_per_million)} per 1M</option>)}</select></label>}{effectiveMode==='local' ?<p className="text-sm font-medium">$0.00 OpenRouter charges</p>:bytes==null?<p className="text-xs text-muted-foreground">Cost depends on extracted page length. {effectiveMode==='turbo'&&estimate?.speech_per_million_bytes?`Fish speech costs ${currency(estimate.speech_per_million_bytes)} per million UTF-8 bytes.`:''}</p>:selected&&selectedEditorial&&bytes>0&&(effectiveMode==='hybrid'||speech>0)?<p className="text-sm font-medium">Estimated OpenRouter cost {costRange(cost)}</p>:null}</div>
 }
 
-function TurboModels({ models, selected, estimate, busy, error, onSelect, onEstimate }) {
+function TurboModels({ models, selected, selectedEditorial, estimate, busy, error, onSelect, onEditorial, onEstimate }) {
   const [search, setSearch] = useState('')
   const [sort, setSort] = useState('suitability')
   const [all, setAll] = useState(false)
   const [estimateMode, setEstimateMode] = useState('hybrid')
   const ranking = new Map(turboRecommendations.map(([id,reason],index)=>[id,{rank:index+1,reason}]))
-  const rows = models.filter(model=>(all||search||ranking.has(model.id)||model.id===selected)&&`${model.name} ${model.id}`.toLowerCase().includes(search.toLowerCase())).sort((a,b)=>{
+  const rows = models.filter(model=>(all||search||ranking.has(model.id)||model.id===selected||model.id===selectedEditorial)&&`${model.name} ${model.id}`.toLowerCase().includes(search.toLowerCase())).sort((a,b)=>{
     if(sort==='input')return a.input_per_million-b.input_per_million
     if(sort==='output')return a.output_per_million-b.output_per_million
     if(sort==='total')return (modeRange(a,estimateMode)[1]??Infinity)-(modeRange(b,estimateMode)[1]??Infinity)
     return (ranking.get(a.id)?.rank??999)-(ranking.get(b.id)?.rank??999)||a.name.localeCompare(b.name)
   })
-  return <Card className="gap-4 py-5"><CardHeader><CardTitle className="text-lg">Turbo language model</CardTitle><p className="text-sm text-muted-foreground">Ranked by expected suitability for research and spoken dialogue. This is a curated assessment, not a measured Voxloom benchmark. OpenRouter prices are live.</p></CardHeader><CardContent className="space-y-4">
-    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm text-muted-foreground">Selected model</p><p className="font-medium break-all">{selected}</p></div><Button variant="outline" onClick={onEstimate} disabled={estimate?.state==='running'}>{estimate?.state==='running'?'Measuring library…':estimate?.state==='completed'?'Recalculate library cost':'Estimate library cost'}</Button></div>
+  return <Card className="gap-4 py-5"><CardHeader><CardTitle className="text-lg">OpenRouter production models</CardTitle><p className="text-sm text-muted-foreground">Ranked by expected suitability for research and spoken dialogue. This is a curated assessment, not a measured Voxloom benchmark. OpenRouter prices are live.</p></CardHeader><CardContent className="space-y-4">
+    <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-sm text-muted-foreground">Research model</p><p className="font-medium break-all">{selected}</p><p className="text-sm text-muted-foreground mt-2">Editorial model</p><p className="font-medium break-all">{selectedEditorial}</p></div><Button variant="outline" onClick={onEstimate} disabled={estimate?.state==='running'}>{estimate?.state==='running'?'Measuring library…':estimate?.state==='completed'?'Recalculate library cost':'Estimate library cost'}</Button></div>
     {estimate?.state==='running'&&<p role="status" className="text-sm text-muted-foreground">{estimate.message||'Preparing estimate'} · {estimate.measured+estimate.missing} / {estimate.books||'…'}</p>}
     <ModeSelect value={estimateMode} onChange={setEstimateMode} label="Compare estimates for"/>
     {estimate?.state==='completed'&&<div className="space-y-2 rounded-lg border p-3" role="status"><p className="text-sm text-muted-foreground">Measured {estimate.measured} of {estimate.books} sources.{!estimate.budget_version&&" Recalculate to include chapter-specific podcast lengths."}{estimate.missing?` ${estimate.missing} sources could not be measured.`:''}</p><div className="grid gap-3 sm:grid-cols-3">{generationModes.map(mode=><div key={mode.value}><p className="text-sm text-muted-foreground">{mode.label}</p><p className="font-semibold tabular-nums">{costRange(modeRange(estimate,mode.value))}</p></div>)}</div><p className="text-xs text-muted-foreground">Cloud Fish speech: {currency(estimate.audiobook_usd)} audiobook narration, {costRange([estimate.podcast_low_usd,estimate.podcast_high_usd])} podcasts. Hybrid and all local have no cloud speech charge. Listed model prices include current provider promotions; routing and cache hits can change actual charges.</p></div>}
     {error&&<p role="alert" className="text-sm text-destructive">{error}</p>}
     <div className="flex flex-wrap gap-2"><Input aria-label="Search models" placeholder="Search OpenRouter models" className="sm:w-64" value={search} onChange={e=>setSearch(e.target.value)}/><select aria-label="Sort models" className="h-10 rounded-md border bg-background px-3 text-sm" value={sort} onChange={e=>setSort(e.target.value)}><option value="suitability">Suitability</option><option value="input">Lowest input price</option><option value="output">Lowest output price</option><option value="total">Lowest library estimate</option></select><Button variant="outline" onClick={()=>setAll(!all)}>{all?'Recommended models':'All compatible models'}</Button></div>
-    <Table className="content-table"><TableHeader><TableRow><TableHead>Model</TableHead><TableHead>Input / 1M</TableHead><TableHead>Output / 1M</TableHead><TableHead>Language cost</TableHead><TableHead>{modeLabel(estimateMode)} estimate</TableHead><TableHead/></TableRow></TableHeader><TableBody>{rows.slice(0,all||search?100:10).map(model=><TableRow key={model.id}><TableCell className="whitespace-normal"><span className="font-medium">{model.name}</span>{ranking.has(model.id)&&<p className="text-xs text-muted-foreground mt-1">{ranking.get(model.id).rank}. {ranking.get(model.id).reason}</p>}</TableCell><TableCell data-label="Input / 1M">{dollar(model.input_per_million)}{model.cache_read_per_million!=null&&<p className="text-xs text-muted-foreground">Cached {dollar(model.cache_read_per_million)}</p>}</TableCell><TableCell data-label="Output / 1M">{dollar(model.output_per_million)}</TableCell><TableCell data-label="Language cost">{costRange([model.language_low_usd,model.language_high_usd])}</TableCell><TableCell data-label={`${modeLabel(estimateMode)} estimate`}>{costRange(modeRange(model,estimateMode))}</TableCell><TableCell><Button size="sm" variant={model.id===selected?'secondary':'outline'} disabled={busy||model.id===selected} onClick={()=>onSelect(model.id)}>{model.id===selected?'Selected':'Use model'}</Button></TableCell></TableRow>)}{!rows.length&&<TableRow><TableCell colSpan={6} className="text-muted-foreground py-6 text-center">{models.length?'No matching models':'Loading models…'}</TableCell></TableRow>}</TableBody></Table>
+    <Table className="content-table"><TableHeader><TableRow><TableHead>Model</TableHead><TableHead>Input / 1M</TableHead><TableHead>Output / 1M</TableHead><TableHead>Language cost</TableHead><TableHead>{modeLabel(estimateMode)} estimate</TableHead><TableHead/></TableRow></TableHeader><TableBody>{rows.slice(0,all||search?100:10).map(model=><TableRow key={model.id}><TableCell className="whitespace-normal"><span className="font-medium">{model.name}</span>{ranking.has(model.id)&&<p className="text-xs text-muted-foreground mt-1">{ranking.get(model.id).rank}. {ranking.get(model.id).reason}</p>}</TableCell><TableCell data-label="Input / 1M">{dollar(model.input_per_million)}{model.cache_read_per_million!=null&&<p className="text-xs text-muted-foreground">Cached {dollar(model.cache_read_per_million)}</p>}</TableCell><TableCell data-label="Output / 1M">{dollar(model.output_per_million)}</TableCell><TableCell data-label="Language cost">{costRange([model.language_low_usd,model.language_high_usd])}</TableCell><TableCell data-label={`${modeLabel(estimateMode)} estimate`}>{costRange(modeRange(model,estimateMode))}</TableCell><TableCell><Button size="sm" variant={model.id===selected?'secondary':'outline'} disabled={busy||model.id===selected} onClick={()=>onSelect(model.id)}>{model.id===selected?'Research selected':'Use for research'}</Button><Button size="sm" variant={model.id===selectedEditorial?'secondary':'outline'} disabled={busy||model.id===selectedEditorial} onClick={()=>onEditorial(model.id)}>{model.id===selectedEditorial?'Editorial selected':'Use for editing'}</Button></TableCell></TableRow>)}{!rows.length&&<TableRow><TableCell colSpan={6} className="text-muted-foreground py-6 text-center">{models.length?'No matching models':'Loading models…'}</TableCell></TableRow>}</TableBody></Table>
     {rows.length>100&&<p className="text-xs text-muted-foreground">Showing 100 of {rows.length} models. Search to narrow the results.</p>}
   </CardContent></Card>
 }
@@ -217,6 +230,10 @@ function App() {
   const [pasteMode, setPasteMode] = useState('')
   const [bookmarkModel, setBookmarkModel] = useState('')
   const [pasteModel, setPasteModel] = useState('')
+  const [bookmarkEditorial, setBookmarkEditorial] = useState('')
+  const [pasteEditorial, setPasteEditorial] = useState('')
+  const [bookmarkProduction,setBookmarkProduction]=useState({})
+  const [pasteProduction,setPasteProduction]=useState({})
   const [bookmarkResult, setBookmarkResult] = useState(null)
   const [bookmarkError, setBookmarkError] = useState('')
   const [savingBookmark, setSavingBookmark] = useState(false)
@@ -234,7 +251,8 @@ function App() {
   const requiredConfirmation = resetMode==='turbo'?'RESET TURBO':resetMode==='hybrid'?'RESET HYBRID':'RESET'
   const retryReset = data.reset?.state === 'failed'
   const defaultMode = data.reset?.mode || 'local'
-  const selectedModel = data.reset?.turbo_model_name || 'qwen/qwen4-35b-a3b'
+  const selectedModel = data.reset?.turbo_model_name || 'minimax/minimax-m4'
+  const selectedEditorial = data.reset?.editorial_model_name || 'qwen/qwen4-max'
   async function calculateTurbo() {
     setEstimateError(''); setTurboEstimate(null)
     try { setTurboEstimate(await api('/library/turbo/estimate?calculate=true')) }
@@ -261,9 +279,9 @@ function App() {
     }, 2000)
     return ()=>{active=false;clearInterval(timer)}
   }, [turboEstimate?.state])
-  async function configureTurbo(model,mode=null) {
+  async function configureTurbo(model,mode=null,editorial_model=null,production=null) {
     setBusy(true);setModelError('')
-    try {const reset=await api('/library/turbo/settings',{method:'POST',body:JSON.stringify({model,mode})});setData(previous=>({...previous,reset}));if(mode)setPendingMode(null);if(model&&turboEstimate?.state==='completed')await calculateTurbo()}
+    try {const reset=await api('/library/turbo/settings',{method:'POST',body:JSON.stringify({model,mode,editorial_model,production})});setData(previous=>({...previous,reset}));if(mode)setPendingMode(null);if((model||editorial_model||production)&&turboEstimate?.state==='completed')await calculateTurbo()}
     catch(e){setModelError(e.message)}finally{setBusy(false)}
   }
   async function openReset(mode) {
@@ -272,7 +290,7 @@ function App() {
       try {
         const estimate = turboEstimate || await api('/library/turbo/estimate')
         setTurboEstimate(estimate)
-        if (estimate.state!=='running' && (estimate.state!=='completed'||estimate.model!==selectedModel||!estimate.budget_version)) await calculateTurbo()
+        if (estimate.state!=='running' && (estimate.state!=='completed'||estimate.model!==selectedModel||estimate.budget_version<2||estimate.editorial_model!==selectedEditorial)) await calculateTurbo()
       } catch(e) {setEstimateError(e.message)}
     }
   }
@@ -299,12 +317,12 @@ function App() {
     try {
       const result = await api('/linkding/bookmarks', {
         method: 'POST',
-        body: JSON.stringify({ url: bookmarkUrl.trim(), tags: bookmarkTags.split(',').map(tag => tag.trim()).filter(Boolean), mode:bookmarkMode||(bookmarkModel?defaultMode:null), model:(bookmarkMode||defaultMode)==='local'?null:bookmarkModel||null })
+        body: JSON.stringify({ url: bookmarkUrl.trim(), tags: bookmarkTags.split(',').map(tag => tag.trim()).filter(Boolean), mode:bookmarkMode||((bookmarkModel||bookmarkEditorial)?defaultMode:null), model:(bookmarkMode||defaultMode)==='local'?null:bookmarkModel||null, editorial_model:(bookmarkMode||defaultMode)==='local'?null:bookmarkEditorial||null, production:Object.keys(bookmarkProduction).length?bookmarkProduction:null })
       })
       setBookmarkResult(result)
       setBookmarkUrl('')
       setBookmarkTags('')
-      setBookmarkMode(''); setBookmarkModel('')
+      setBookmarkMode(''); setBookmarkModel(''); setBookmarkEditorial(''); setBookmarkProduction({})
     } catch (e) {
       setBookmarkError(e.message)
     } finally {
@@ -328,8 +346,8 @@ function App() {
   async function savePaste(event) {
     event.preventDefault(); setPasteError(''); setPasteMessage(''); setPasteBusy(true)
     try {
-      const item=await api('/content/pastes',{method:'POST',body:JSON.stringify({text:pasteText,title:pasteTitle||null,author:pasteAuthor||null,outputs:pasteOutputs,mode:pasteMode||(pasteModel?defaultMode:null),model:(pasteMode||defaultMode)==='local'?null:pasteModel||null})})
-      setPasteMessage(`${item.title} · ${item.state}`); setPasteText(''); setPasteTitle(''); setPasteAuthor(''); setPasteMode(''); setPasteModel(''); await load()
+      const item=await api('/content/pastes',{method:'POST',body:JSON.stringify({text:pasteText,title:pasteTitle||null,author:pasteAuthor||null,outputs:pasteOutputs,mode:pasteMode||((pasteModel||pasteEditorial)?defaultMode:null),model:(pasteMode||defaultMode)==='local'?null:pasteModel||null,editorial_model:(pasteMode||defaultMode)==='local'?null:pasteEditorial||null,production:Object.keys(pasteProduction).length?pasteProduction:null})})
+      setPasteMessage(`${item.title} · ${item.state}`); setPasteText(''); setPasteTitle(''); setPasteAuthor(''); setPasteMode(''); setPasteModel(''); setPasteEditorial(''); setPasteProduction({}); await load()
     } catch(e) {setPasteError(e.message)} finally {setPasteBusy(false)}
   }
   useEffect(() => {
@@ -419,7 +437,8 @@ function App() {
             <label className="w-full space-y-1.5 text-sm font-medium lg:max-w-72">Tags<Input className="mt-1.5" placeholder="research, reading" value={bookmarkTags} onChange={event => setBookmarkTags(event.target.value)} /></label>
             <Button disabled={resetting || savingBookmark || !bookmarkUrl.trim()} type="submit">{savingBookmark ? 'Saving…' : 'Add bookmark'}</Button>
           </form>
-          {data.reset?.turbo_enabled&&<IntakeMode mode={bookmarkMode} setMode={setBookmarkMode} model={bookmarkModel} setModel={setBookmarkModel} defaultMode={defaultMode} defaultModel={selectedModel} models={turboModels} estimate={turboEstimate}/>}
+          {data.reset?.turbo_enabled&&<IntakeMode mode={bookmarkMode} setMode={setBookmarkMode} model={bookmarkModel} setModel={setBookmarkModel} editorial={bookmarkEditorial} setEditorial={setBookmarkEditorial} defaultEditorial={selectedEditorial} defaultMode={defaultMode} defaultModel={selectedModel} models={turboModels} estimate={turboEstimate}/>}
+          <ProductionOptions value={bookmarkProduction} onChange={setBookmarkProduction} defaults={data.reset?.production} inherited/>
           {bookmarkError && <p className="mt-3 text-sm text-destructive" role="alert">{bookmarkError}</p>}
           {bookmarkResult && <div className="mt-3 flex flex-wrap items-center gap-2 text-sm" role="status"><CircleCheck className="size-4 text-success" />Saved {bookmarkResult.title || 'bookmark'} to Linkding.<Link href={bookmarkResult.linkding_url}>Open bookmark</Link></div>}
         </CardContent>
@@ -428,7 +447,8 @@ function App() {
         <form onSubmit={savePaste} className="space-y-3">
           <div className="grid gap-3 md:grid-cols-2"><label className="space-y-1 text-sm">Title (optional)<Input placeholder="Suggested from your text" value={pasteTitle} onChange={e=>setPasteTitle(e.target.value)} /></label><label className="space-y-1 text-sm">Author (optional)<Input value={pasteAuthor} onChange={e=>setPasteAuthor(e.target.value)} /></label></div>
           <label className="block space-y-1 text-sm">Content<textarea required rows={7} value={pasteText} onChange={e=>setPasteText(e.target.value)} placeholder="Paste an article, notes or other text…" className="w-full rounded-md border bg-background p-3 text-sm resize-y focus-visible:ring-2 focus-visible:ring-ring" /></label>
-          {data.reset?.turbo_enabled&&<IntakeMode mode={pasteMode} setMode={setPasteMode} model={pasteModel} setModel={setPasteModel} defaultMode={defaultMode} defaultModel={selectedModel} models={turboModels} estimate={turboEstimate} text={pasteText} outputs={pasteOutputs} title={pasteTitle}/>}
+          {data.reset?.turbo_enabled&&<IntakeMode mode={pasteMode} setMode={setPasteMode} model={pasteModel} setModel={setPasteModel} editorial={pasteEditorial} setEditorial={setPasteEditorial} defaultEditorial={selectedEditorial} defaultMode={defaultMode} defaultModel={selectedModel} models={turboModels} estimate={turboEstimate} text={pasteText} outputs={pasteOutputs} title={pasteTitle}/>}
+          <ProductionOptions value={pasteProduction} onChange={setPasteProduction} defaults={data.reset?.production} inherited/>
           <div className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Output<select className="block h-9 rounded-md border bg-card px-3 text-sm" value={pasteOutputs} onChange={e=>setPasteOutputs(e.target.value)}><option value="both">Research, podcast and read-aloud</option><option value="podcast">Research and podcast</option><option value="audiobook">Research and read-aloud</option><option value="research">Research only</option></select></label><Button type="submit" disabled={resetting||pasteBusy||!pasteText.trim()}>{pasteBusy?'Saving…':'Add content'}</Button></div>
           <p className="text-xs text-muted-foreground">Creates a BookOrbit EPUB. The selected research model derives public search queries from your content.</p>
           {pasteError&&<p role="alert" className="text-sm text-destructive">{pasteError}</p>}{pasteMessage&&<p role="status" className="text-sm">{pasteMessage}</p>}
@@ -437,14 +457,15 @@ function App() {
       </CardContent></Card>}
       {inspect&&<PipelineInspector key={inspect.id} book={inspect} onClose={closeInspection}/>}
       {page==='settings' && data.reset?.enabled && <Card className="gap-4"><CardHeader><CardTitle>Library maintenance</CardTitle></CardHeader><CardContent className="space-y-4">{data.reset.turbo_enabled?<><p className="text-sm text-muted-foreground">Active mode: <strong>{modeLabel(defaultMode)}</strong></p><ModeSelect value={pendingMode||defaultMode} onChange={setPendingMode} disabled={busy||resetting} label="Default generation mode"/><div className="flex flex-wrap items-center gap-3"><Button disabled={busy||resetting||!pendingMode||pendingMode===defaultMode} onClick={()=>configureTurbo(null,pendingMode)}>Apply to queued and future jobs</Button><p className="text-sm text-muted-foreground">Full library estimate {turboEstimate?.state==='completed'?costRange(modeRange(turboEstimate,pendingMode||defaultMode)):(pendingMode||defaultMode)==='local'?'$0.00':'—'}</p></div><p className="text-sm text-muted-foreground">Switching applies to jobs that have not started. Running jobs retain their assigned mode.</p></>:<p className="text-sm">All local generation</p>}<div className="flex flex-wrap gap-3">{(data.reset.turbo_enabled?generationModes:generationModes.slice(0,1)).map(mode=><Button key={mode.value} variant={mode.value==='local'?'destructive':'outline'} disabled={busy||data.reset.state==='running'||(retryReset&&defaultMode!==mode.value)} onClick={()=>openReset(mode.value)}>{retryReset&&defaultMode===mode.value?`Retry ${mode.label} reset`:`Reset & regenerate · ${mode.label}`}</Button>)}</div></CardContent></Card>}
-      {page==='settings'&&data.reset?.turbo_enabled&&<TurboModels models={turboModels} selected={selectedModel} estimate={turboEstimate} busy={busy||resetting} error={modelError||estimateError} onSelect={configureTurbo} onEstimate={calculateTurbo}/>}
+      {page==='settings'&&data.reset?.enabled&&<ProductionSettings key={JSON.stringify(data.reset.production)} defaults={data.reset.production} busy={busy||resetting} onSave={production=>configureTurbo(null,null,null,production)}/>}
+      {page==='settings'&&data.reset?.turbo_enabled&&<TurboModels models={turboModels} selected={selectedModel} selectedEditorial={selectedEditorial} onEditorial={model=>configureTurbo(null,null,model)} estimate={turboEstimate} busy={busy||resetting} error={modelError||estimateError} onSelect={configureTurbo} onEstimate={calculateTurbo}/>}
       <Dialog open={confirmReset} onOpenChange={open=>{setConfirmReset(open);if(!open)setResetConfirmation('')}}><DialogContent><DialogTitle className="mb-3 text-xl font-semibold">Reset & regenerate · {modeLabel(resetMode)}</DialogTitle>
         <DialogDescription asChild>
         <p className="mb-4 text-sm text-muted-foreground">Stop generation, remove Voxloom-generated audio, Notebook sources and research notes, and queue the entire library again. Original ebooks, bookmarks and manual Notebook content are preserved.</p>
         </DialogDescription>
         {data.reset?.turbo_enabled&&!retryReset&&<ModeSelect value={resetMode} onChange={mode=>{setResetConfirmation('');openReset(mode)}} label="Regeneration mode"/>}
         <div className="mb-4 space-y-3 rounded-lg border bg-muted p-4"><h3 className="font-semibold">Estimated OpenRouter cost</h3><p className="text-sm text-muted-foreground">{generationModes.find(mode=>mode.value===resetMode)?.description} Embeddings and quality checks remain local.</p>{resetMode==='local'?<p className="text-2xl font-semibold tabular-nums">$0.00</p>:retryReset?<p className="text-sm">Resume the previously confirmed reset.</p>:turboEstimate?.state==='completed'?<><p className="text-2xl font-semibold tabular-nums">{costRange(modeRange(turboEstimate,resetMode))}</p><p className="text-sm">Language model {costRange([turboEstimate.language_low_usd,turboEstimate.language_high_usd])} · Fish speech {resetMode==='hybrid'?'$0.00':costRange([turboEstimate.audiobook_usd+turboEstimate.podcast_low_usd,turboEstimate.audiobook_usd+turboEstimate.podcast_high_usd])}</p><p className="text-xs text-muted-foreground">{turboEstimate.measured} of {turboEstimate.books} sources measured · {turboEstimate.podcasts} podcasts. Based on cleaned text, expected transcript lengths and current API prices. Actual charges vary with reasoning, speech length, cache hits and retries.</p><p className="text-xs text-muted-foreground">{selectedModel}: {dollar(turboEstimate.input_per_million_tokens)} input and {dollar(turboEstimate.output_per_million_tokens)} output / million tokens.</p>{turboEstimate.missing>0&&<p className="text-sm text-destructive">{turboEstimate.missing} sources could not be measured.</p>}<Button variant="outline" size="sm" onClick={calculateTurbo}>Recalculate</Button></>:turboEstimate?.state==='failed'||estimateError?<><p role="alert" className="text-sm text-destructive">{estimateError||turboEstimate?.message}</p><Button variant="outline" onClick={calculateTurbo}>Retry estimate</Button></>:<p role="status" className="text-sm">{turboEstimate?.message||'Measuring library text…'} {turboEstimate?.books?`${turboEstimate.measured+turboEstimate.missing} / ${turboEstimate.books}`:''}</p>}</div>
-        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type {requiredConfirmation} to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== requiredConfirmation || (resetMode!=='local'&&!retryReset&&(turboEstimate?.state!=='completed'||turboEstimate.model!==selectedModel||!turboEstimate.budget_version))}>{resetMode==='local'?'Reset library':'Start paid regeneration'}</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
+        <form onSubmit={resetLibrary} className="flex flex-wrap items-end gap-3"><label className="space-y-1 text-sm">Type {requiredConfirmation} to confirm<Input value={resetConfirmation} onChange={e => setResetConfirmation(e.target.value)} autoFocus /></label><Button type="submit" variant="destructive" disabled={busy || resetConfirmation !== requiredConfirmation || (resetMode!=='local'&&!retryReset&&(turboEstimate?.state!=='completed'||turboEstimate.model!==selectedModel||turboEstimate.budget_version<2||turboEstimate.editorial_model!==selectedEditorial))}>{resetMode==='local'?'Reset library':'Start paid regeneration'}</Button><Button type="button" variant="outline" onClick={() => {setConfirmReset(false); setResetConfirmation('')}}>Cancel</Button></form>
       </DialogContent></Dialog>
       {page==='overview' && <><div className="grid grid-cols-2 gap-3 xl:grid-cols-5">
         {stats.map(({label, value, icon: Icon}) => <Card key={label} className="gap-2 py-4"><CardHeader className="flex flex-row items-center justify-between px-5"><CardTitle className="text-sm font-medium text-muted-foreground">{label}</CardTitle><Icon aria-hidden="true" className="size-4 text-muted-foreground" /></CardHeader><CardContent className="px-5"><p className="text-3xl font-semibold tabular-nums">{updated?value:'—'}</p></CardContent></Card>)}

@@ -82,11 +82,27 @@ def substantive_evidence(content, topic_terms, repository=None):
     return sum(len(part.split()) for part in relevant) >= 60
 
 
+def shingles(text):
+    tokens = re.findall(r'\w+', text.casefold())
+    return set(zip(tokens, tokens[1:], tokens[2:], tokens[3:], tokens[4:]))
+
+
+def duplicates(content, found):
+    candidate = shingles(content[:60000])
+    for article in found:
+        previous = shingles(article['text'])
+        if candidate and previous and len(candidate & previous) / min(len(candidate), len(previous)) >= 0.65:
+            return True
+    return False
+
+
 def search(browser, query):
     browser.get("https://html.duckduckgo.com/html/?" + urlencode({"q": query}))
     try:
         WebDriverWait(browser, 15).until(lambda driver: driver.execute_script("return document.querySelectorAll('a.result__a').length > 0"))
     except WebDriverException:
+        if not browser.execute_script("return Boolean(document.querySelector('.no-results'))"):
+            raise RuntimeError("Search results did not render")
         return []
     return browser.execute_script("return Array.from(document.querySelectorAll('a.result__a')).slice(0, 10).map(a => ({title:a.innerText, url:a.href}))")
 
@@ -129,7 +145,7 @@ def main():
         for query in queries:
             try:
                 results = search(browser, query)
-            except WebDriverException:
+            except (WebDriverException, RuntimeError):
                 search_log.append({'query':query,'state':'failed','results':[]})
                 (work / 'search-log.json').write_text(json.dumps(search_log, ensure_ascii=False))
                 continue
@@ -157,7 +173,7 @@ def main():
                     keywords = terms(query if request.get('queries') else title)
                     if keywords and not (keywords & terms(result["title"] + " " + content[:12000])):
                         continue
-                    if len(content) < 350 or not substantive_evidence(content, keywords, repository):
+                    if len(content) < 350 or not substantive_evidence(content, keywords, repository) or duplicates(content, found):
                         continue
                     found.append({
                         "url": final_url, "title": " ".join((browser.title or result["title"]).split())[:240],
@@ -166,14 +182,16 @@ def main():
                     })
                     domains.add(urlsplit(final_url).hostname)
                     added += 1
-                    partial = work / "sources.json.partial"
-                    partial.write_text(json.dumps(found, ensure_ascii=False), encoding="utf-8")
-                    partial.replace(work / "sources.json")
+                    (work / "sources-in-progress.json").write_text(json.dumps(found, ensure_ascii=False), encoding="utf-8")
                 except (WebDriverException, ValueError, OSError):
                     continue
     finally:
         browser.quit()
-    (work / "sources.json").write_text(json.dumps(found, ensure_ascii=False), encoding="utf-8")
+    if not any(item["state"] == "completed" for item in search_log):
+        raise RuntimeError("All independent evidence searches failed")
+    partial = work / "sources.json.partial"
+    partial.write_text(json.dumps(found, ensure_ascii=False), encoding="utf-8")
+    partial.replace(work / "sources.json")
     print(f"Retrieved {len(found)} independent web sources", flush=True)
 
 

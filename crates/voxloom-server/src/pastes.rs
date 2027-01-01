@@ -37,6 +37,10 @@ pub struct Paste {
     pub generation_mode: Option<String>,
     #[serde(default)]
     pub generation_model_id: Option<String>,
+    #[serde(default)]
+    pub editorial_model_id: Option<String>,
+    #[serde(default)]
+    pub production: Option<crate::reset::ProductionPreferences>,
     pub state: String,
     pub bookorbit_id: Option<u64>,
     pub book_id: Option<BookId>,
@@ -140,6 +144,8 @@ impl Pastes {
         turbo_epoch: Option<String>,
         generation_mode: Option<String>,
         generation_model_id: Option<String>,
+        editorial_model_id: Option<String>,
+        production: Option<crate::reset::ProductionPreferences>,
     ) -> Result<Paste, CoreError> {
         let _guard = self.gate.lock().await;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -157,6 +163,8 @@ impl Pastes {
             turbo_epoch,
             generation_mode,
             generation_model_id,
+            editorial_model_id,
+            production,
             state: "queued".into(),
             bookorbit_id: None,
             book_id: None,

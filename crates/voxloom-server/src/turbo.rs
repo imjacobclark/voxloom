@@ -41,6 +41,16 @@ pub struct Estimate {
     #[serde(default)]
     pub model: String,
     #[serde(default)]
+    pub editorial_model: String,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub length: Option<String>,
+    #[serde(default)]
+    pub editorial_input_per_million_tokens: Option<f64>,
+    #[serde(default)]
+    pub editorial_output_per_million_tokens: Option<f64>,
+    #[serde(default)]
     pub measured_at: Option<String>,
 }
 
@@ -62,6 +72,8 @@ impl Estimate {
     pub(crate) fn update_cost(&mut self) {
         let input = self.input_per_million_tokens / 1e6;
         let output = self.output_per_million_tokens / 1e6;
+        let editorial_input = self.editorial_input_per_million_tokens.unwrap_or(self.input_per_million_tokens) / 1e6;
+        let editorial_output = self.editorial_output_per_million_tokens.unwrap_or(self.output_per_million_tokens) / 1e6;
         let speech = self.speech_per_million_bytes / 1e6;
         // Price measured audiobook bytes once. Podcast length and text-model
         // reasoning vary, so show a range; successful speech repeated for quality
@@ -72,10 +84,10 @@ impl Estimate {
         self.audiobook_usd = narration * speech;
         self.podcast_low_usd = if self.budget_version > 0 { self.podcast_low_bytes as f64 } else { self.podcasts as f64 * 18000.0 } * speech;
         self.podcast_high_usd = if self.budget_version > 0 { self.podcast_high_bytes as f64 } else { self.podcasts as f64 * 45000.0 } * speech;
-        self.language_low_usd = (research_tokens * 1.3 + podcasts * 25000.0) * input
-            + (research_tokens * 0.12 + podcasts * 10000.0) * output;
-        self.language_high_usd = (research_tokens * 3.0 + podcasts * 100000.0) * input
-            + (research_tokens * 0.5 + podcasts * 35000.0) * output;
+        self.language_low_usd = research_tokens * 1.3 * input + podcasts * 25000.0 * editorial_input
+            + research_tokens * 0.12 * output + podcasts * 10000.0 * editorial_output;
+        self.language_high_usd = research_tokens * 3.0 * input + podcasts * 100000.0 * editorial_input
+            + research_tokens * 0.5 * output + podcasts * 35000.0 * editorial_output;
         self.low_usd = self.audiobook_usd + self.podcast_low_usd + self.language_low_usd;
         self.high_usd = self.audiobook_usd + self.podcast_high_usd + self.language_high_usd;
     }
@@ -120,19 +132,27 @@ pub async fn calculate(
     scratch: &Path,
     status: &Mutex<Estimate>,
     model: &str,
+    editorial: &str,
+    production: &crate::reset::ProductionPreferences,
 ) -> Result<(), String> {
     let library = app
         .notebook_library
         .as_ref()
         .ok_or("Notebook library is unavailable")?;
     let (input, output, speech) = library.turbo_rates(model).await.map_err(|e| e.message)?;
+    let (editorial_input, editorial_output, _) = library.turbo_rates(editorial).await.map_err(|e| e.message)?;
     let mut estimate = Estimate {
         state: "running".into(),
         model: model.into(),
         speech_per_million_bytes: speech * 1e6,
         input_per_million_tokens: input * 1e6,
         output_per_million_tokens: output * 1e6,
-        budget_version: 1,
+        budget_version: 2,
+        editorial_model: editorial.into(),
+        profile: production.profile.clone(),
+        length: production.length.clone(),
+        editorial_input_per_million_tokens: Some(editorial_input * 1e6),
+        editorial_output_per_million_tokens: Some(editorial_output * 1e6),
         ..Default::default()
     };
     let mut books = Vec::new();
@@ -189,8 +209,20 @@ pub async fn calculate(
             Ok((bytes, chapters)) => {
                 estimate.measured += 1;
                 if podcast {
-                    let budget = chapters.map(|n| voxloom_adapters::open_notebook::NotebookLibrary::podcast_budget(&book,n)).unwrap_or((25,40,8));
-                    estimate.add_podcast(budget);
+                    let budget = chapters.map(|n| voxloom_adapters::open_notebook::NotebookLibrary::podcast_budget(&book,n,bytes)).unwrap_or((25,40,8));
+                    let budget = match production.profile.as_deref() {
+                        Some("brief") => (3,5,3),
+                        Some("technical") => (20,40,9),
+                        Some("documentary") => (25,45,9),
+                        Some("fiction") => (20,30,7),
+                        Some("debate") => (15,30,7),
+                        Some("critique") => (12,23,6),
+                        Some("chapter_companion") => (10,20,5),
+                        Some("deep_dive") => (25,40,8),
+                        _ => budget,
+                    };
+                    let length = if budget.2 == 3 { 1.0 } else { match production.length.as_deref() { Some("short") => 0.6, Some("long") => 1.25, _ => 1.0 } };
+                    estimate.add_podcast(((budget.0 as f64*length).ceil() as u64, (budget.1 as f64*length).ceil() as u64, budget.2));
                 }
                 if audio {
                     estimate.audiobook_bytes += bytes;

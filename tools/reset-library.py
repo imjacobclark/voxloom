@@ -276,7 +276,11 @@ def reconcile_article(config):
                 if package.testzip() is not None:
                     raise RuntimeError('Staged replacement EPUB is corrupt')
                 ET.fromstring(package.read('EPUB/package.opf'))
-                ET.fromstring(package.read('EPUB/content.xhtml'))
+                opf = ET.fromstring(package.read('EPUB/package.opf'))
+                ns = {'opf': 'http://www.idpf.org/2007/opf'}
+                hrefs = {item.get('id'): item.get('href') for item in opf.findall('opf:manifest/opf:item', ns)}
+                for ref in opf.findall('opf:spine/opf:itemref', ns):
+                    ET.fromstring(package.read('EPUB/' + hrefs[ref.get('idref')]))
                 if f'Revision: {revision}.' not in package.read('EPUB/package.opf').decode():
                     raise RuntimeError('Replacement EPUB provenance does not match the staged revision')
             archive = state / 'reconciliations' / str(id) / revision

@@ -60,8 +60,23 @@ def speech_progress(job, completed, total, phase, episode=None):
 
 def model_identity(model):
     name = next((getattr(model, key) for key in ('model', 'model_name', 'model_id') if isinstance(getattr(model, key, None), str)), None)
-    provider = type(model).__module__.split('.')[0].removeprefix('langchain_')
+    provider = getattr(model, 'provider', None) or type(model).__module__.split('.')[0].removeprefix('langchain_')
     return f'{provider}/{name}' if name else provider
+
+
+def model_output(response, output):
+    """Keep provider-reported usage with the inspectable result when available."""
+    usage = getattr(response, 'usage_metadata', None) or {}
+    metadata = getattr(response, 'response_metadata', None) or {}
+    provider_usage = metadata.get('token_usage') or metadata.get('usage') or {}
+    if not isinstance(usage, dict):
+        usage = {}
+    if not isinstance(provider_usage, dict):
+        provider_usage = {}
+    measured = {key: value for key, value in {**provider_usage, **usage}.items()
+                if key in {'input_tokens', 'output_tokens', 'total_tokens', 'prompt_tokens',
+                           'completion_tokens', 'cost'} and isinstance(value, (int, float))}
+    return {'response': output, 'reported_usage': measured} if measured else output
 
 
 class TraceStep:

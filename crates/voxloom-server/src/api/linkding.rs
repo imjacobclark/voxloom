@@ -14,6 +14,8 @@ pub struct BookmarkRequest {
     pub turbo: bool,
     pub mode: Option<String>,
     pub model: Option<String>,
+    pub editorial_model: Option<String>,
+    pub production: Option<crate::reset::ProductionPreferences>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -61,8 +63,10 @@ pub async fn add_bookmark(
         .map(|tag| tag.trim().to_owned())
         .filter(|tag| !tag.is_empty())
         .collect();
-    let mode = request.mode.as_deref().or(request.turbo.then_some("turbo"));
-    let selection = if let Some(mode) = mode { Some(s.reset.ensure_intake_mode(&s, mode, request.model.as_deref()).await.map_err(ApiError::bad_request)?) } else { None };
+    if let Some(production) = &request.production { production.validate().map_err(ApiError::bad_request)?; }
+    let default = s.reset.status().await.mode;
+    let mode = request.mode.as_deref().or(request.turbo.then_some("turbo")).or_else(||request.production.as_ref().map(|_|default.as_str()));
+    let selection = if let Some(mode) = mode { Some(s.reset.ensure_intake_mode(&s, mode, request.model.as_deref(), request.editorial_model.as_deref()).await.map_err(ApiError::bad_request)?) } else { None };
     if tags.len() > 32
         || tags
             .iter()
@@ -76,7 +80,7 @@ pub async fn add_bookmark(
         .save(url.as_str(), tags)
         .await
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "linkding_error", e.message))?;
-    if let (Some((epoch, model_id)), Some(mode)) = (selection, mode) { s.reset.record_bookmark_mode(saved.id,&epoch,mode,model_id).await.map_err(|e|ApiError::new(StatusCode::INTERNAL_SERVER_ERROR,"turbo_intake",e))?; }
+    if let (Some((epoch, model_id, editorial_id)), Some(mode)) = (selection, mode) { s.reset.record_bookmark_mode(saved.id,&epoch,mode,model_id,editorial_id,request.production).await.map_err(|e|ApiError::new(StatusCode::INTERNAL_SERVER_ERROR,"turbo_intake",e))?; }
     Ok(Json(BookmarkResponse {
         id: saved.id,
         title: saved.title,

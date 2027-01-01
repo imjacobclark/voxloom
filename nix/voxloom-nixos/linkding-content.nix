@@ -75,6 +75,7 @@ in {
       environment = {
         VOXLOOM_LINKDING_EXPORT = cfg.settings.linkding.directory;
         VOXLOOM_LINKDING_OWNER = linkding.bookmarkOwner;
+        VOXLOOM_MAX_TEXT_BYTES = toString (cfg.settings.extraction.max_chars or 600000);
         VOXLOOM_FIREFOX = lib.getExe pkgs.firefox;
         VOXLOOM_GECKODRIVER = lib.getExe pkgs.geckodriver;
       };

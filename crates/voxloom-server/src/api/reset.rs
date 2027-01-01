@@ -23,11 +23,11 @@ pub struct EstimateQuery {
 }
 
 #[derive(Deserialize)]
-pub struct TurboSettings { model: Option<String>, #[serde(default)] local: bool, mode: Option<String> }
+pub struct TurboSettings { model: Option<String>, editorial_model: Option<String>, production: Option<crate::reset::ProductionPreferences>, #[serde(default)] local: bool, mode: Option<String> }
 
 pub async fn settings(State(app):State<AppState>, Json(request):Json<TurboSettings>) -> Result<Json<ResetStatus>,ApiError> {
     let mode = request.mode.as_deref().or(request.local.then_some("local"));
-    let status = app.reset.configure_turbo(&app,request.model,mode).await.map_err(|error|ApiError::new(StatusCode::CONFLICT,"turbo_settings",error))?;
+    let status = app.reset.configure_turbo(&app,request.model,request.editorial_model,mode,request.production).await.map_err(|error|ApiError::new(StatusCode::CONFLICT,"turbo_settings",error))?;
     Ok(Json(status))
 }
 

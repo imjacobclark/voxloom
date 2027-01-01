@@ -44,11 +44,11 @@ edit('api/routers/transformations.py', [
 ])
 edit('open_notebook/graphs/transformation.py', [
     ('    transformation: Transformation = state["transformation"]\n\n    try:', '    transformation: Transformation = state["transformation"]\n    trace = None\n\n    try:'),
-    ('        response = await chain.ainvoke(payload)', '''        from open_notebook.voxloom_pipeline_trace import TraceStep, model_identity
+    ('        response = await chain.ainvoke(payload)', '''        from open_notebook.voxloom_pipeline_trace import TraceStep, model_identity, model_output
         trace = TraceStep(config.get("configurable", {}).get("voxloom_trace_job"), config.get("configurable", {}).get("voxloom_trace_stage") or transformation.title,
-                          model_identity(chain), prompt=[{"role":"system","content":system_prompt}, {"role":"user","content":content_str}])
+                          config.get("configurable", {}).get("model_id") or model_identity(chain), prompt=[{"role":"system","content":system_prompt}, {"role":"user","content":content_str}])
         response = await chain.ainvoke(payload)'''),
-    ('        return {\n            "output": cleaned_content,', '        if trace: trace.finish(cleaned_content)\n        return {\n            "output": cleaned_content,'),
+    ('        return {\n            "output": cleaned_content,', '        if trace: trace.finish(model_output(response, cleaned_content))\n        return {\n            "output": cleaned_content,'),
     ('    except OpenNotebookError:\n        raise\n    except Exception as e:', '    except OpenNotebookError as e:\n        if trace: trace.fail(e)\n        raise\n    except Exception as e:\n        if trace: trace.fail(e)'),
 ])
 edit('api/routers/notebooks.py', [
