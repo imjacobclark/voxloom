@@ -3,6 +3,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import socket
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -97,6 +98,18 @@ with TemporaryDirectory() as directory:
         assert chat(public, {'num_ctx': 65536})[-1]['done']
         assert calls[-1][1]['options']['num_ctx'] == 65536
         assert 'think' not in calls[-1][1]
+
+        count = len(calls)
+        with open(lock_path, 'a') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            body = json.dumps({'model':'abandoned'}).encode()
+            with socket.create_connection(('127.0.0.1', public.server_port)) as client:
+                client.sendall(f'POST /api/chat HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n'.encode() + body)
+                time.sleep(0.2)
+            time.sleep(0.2)
+        time.sleep(0.2)
+        assert len(calls) == count, 'Abandoned queued request reached the GPU backend'
+        assert chat(public, {})[-1]['done']
 
         loaded = True
         count = len(calls)

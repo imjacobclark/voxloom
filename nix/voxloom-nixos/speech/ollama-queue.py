@@ -7,6 +7,7 @@ import fcntl
 import http.client
 import json
 import os
+import select
 import threading
 import time
 from contextlib import nullcontext
@@ -88,6 +89,14 @@ class Handler(BaseHTTPRequestHandler):
             size -= len(chunk)
             yield chunk
 
+    def client_disconnected(self):
+        # Linux reports a peer's FIN even if request bytes remain buffered.
+        # Skip abandoned queued requests before allocating any GPU resources.
+        closed = select.POLLRDHUP | select.POLLHUP | select.POLLERR
+        poller = select.poll()
+        poller.register(self.connection, closed)
+        return any(events & closed for _, events in poller.poll(0))
+
     def proxy(self):
         route = urlsplit(self.path).path
         inference = self.command == 'POST' and route in INFERENCE_PATHS
@@ -105,10 +114,15 @@ class Handler(BaseHTTPRequestHandler):
         with lock as lease:
             if inference:
                 fcntl.flock(lease, fcntl.LOCK_EX)
+                if self.client_disconnected():
+                    return
                 try:
                     wait_for_fish(self.server.fish_port)
                 except TimeoutError as error:
-                    self.send_error(503, str(error))
+                    if not self.client_disconnected():
+                        self.send_error(503, str(error))
+                    return
+                if self.client_disconnected():
                     return
             connection = http.client.HTTPConnection('127.0.0.1', self.server.backend_port, timeout=TIMEOUT)
             response_started = False
