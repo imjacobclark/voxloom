@@ -20,6 +20,7 @@ pub struct ImportRow {
     pub tags: Vec<String>,
     pub archived: bool,
     pub render_state: String,
+    pub render_method: Option<String>,
     pub render_error: Option<String>,
     pub retry_at: Option<f64>,
     pub render_attempts: u64,
@@ -194,6 +195,7 @@ pub async fn list(State(app): State<AppState>) -> Result<Json<Imports>, ApiError
                 .collect(),
             archived: bookmark.is_none() || current["archived"].as_bool().unwrap_or(false),
             render_state: render_state.into(),
+            render_method: rendered.get(&id).and_then(|entry| string(&entry["render_method"])),
             render_error: failed.then(|| {
                 string(&failure["reason"])
                     .unwrap_or_else(|| "Previous Firefox extraction failed".into())

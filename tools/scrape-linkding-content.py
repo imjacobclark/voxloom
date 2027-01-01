@@ -1,10 +1,14 @@
 """Render Linkding URLs in a real Firefox session, then export readable HTML."""
 import html
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import time
+import re
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urldefrag
 
 from selenium import webdriver
@@ -18,7 +22,7 @@ profile = output / ".firefox-profile"
 profile.mkdir(mode=0o700, exist_ok=True)
 profile.chmod(0o700)
 RETRY_SECONDS = 6 * 60 * 60
-EXTRACTOR_VERSION = 6
+EXTRACTOR_VERSION = 7
 
 # innerText returns text from Firefox's rendered layout, including JavaScript-created
 # content. Keep semantic headings and body blocks, excluding unrelated navigation.
@@ -141,7 +145,12 @@ def render(browser, entry, crawl=True):
                 "return document.readyState !== 'loading' && document.querySelectorAll('a[href]').length > 0"
             ))
             return render_contents(browser, entry)
-        return render_document(browser, entry)
+        try:
+            return render_document(browser, entry)
+        except ExtractionError as error:
+            if error.kind == 'incomplete_repository':
+                return github_readme(entry)
+            raise
     finally:
         browser.switch_to.default_content()
 
@@ -155,6 +164,48 @@ def is_contents_url(url):
     return urlsplit(url).path.rstrip('/').rsplit('/', 1)[-1].lower() in {
         'toc', 'contents', 'table-of-contents', 'toc.html', 'contents.html'
     }
+
+
+def github_readme(entry):
+    """Retrieve the same repository's public README when Firefox cannot render it."""
+    parsed = urlsplit(entry['url'])
+    if parsed.hostname != 'github.com' or not re.fullmatch(r'/[\w.-]+/[\w.-]+/?', parsed.path):
+        raise ExtractionError('incomplete_repository', 'GitHub repository URL is not supported')
+    endpoint = 'https://api.github.com/repos' + parsed.path.rstrip('/') + '/readme'
+    request = Request(endpoint, headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'Voxloom source recovery'})
+    try:
+        with urlopen(request, timeout=20) as response:
+            raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ExtractionError('incomplete_repository', 'GitHub README exceeds the recovery size limit')
+        data = json.loads(raw)
+        if data.get('encoding') != 'base64':
+            raise ExtractionError('incomplete_repository', 'GitHub README has no inline content')
+        text = base64.b64decode(data['content']).decode('utf-8')
+    except HTTPError as error:
+        kind = 'source_unavailable' if error.code == 404 else 'browser_error'
+        raise ExtractionError(kind, f'GitHub public README returned HTTP {error.code}; source may be private, removed or temporarily unavailable') from error
+    except (URLError, ValueError, KeyError, UnicodeError) as error:
+        raise ExtractionError('incomplete_repository', 'GitHub public README could not be retrieved') from error
+    if len(text.split()) < 8:
+        raise ExtractionError('incomplete_repository', 'GitHub public README has insufficient content')
+    title = html.escape(entry['title'])
+    blocks = []
+    code = False
+    for line in text.splitlines():
+        if line.strip().startswith('```'):
+            blocks.append('</pre>' if code else '<pre>')
+            code = not code
+        elif code:
+            blocks.append(html.escape(line) + '\n')
+        elif line.strip():
+            heading = re.match(r'^(#{1,6})\s+(.+)$', line)
+            tag = f'h{len(heading[1])}' if heading else 'p'
+            blocks.append(f'<{tag}>{html.escape(heading[2] if heading else line)}</{tag}>')
+    if code:
+        blocks.append('</pre>')
+    provenance = html.escape(str(data.get('sha', '')), quote=True)
+    return f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="voxloom-source-method" content="github-readme-api"><meta name="voxloom-source-revision" content="{provenance}"><title>{title}</title></head><body><h1>{title}</h1>{"".join(blocks)}</body></html>'
 
 
 def render_contents(browser, entry):
@@ -183,16 +234,27 @@ def render_contents(browser, entry):
     maximum = int(os.getenv('VOXLOOM_MAX_TEXT_BYTES', '100000000'))
     sections = []
     total = 0
+    chapter_cache = output / '.chapter-cache'
+    chapter_cache.mkdir(exist_ok=True)
     for url, title in chapters.items():
         if time.monotonic() >= deadline:
             raise ExtractionError('incomplete_contents', 'Chapter crawl exceeded one hour')
-        document = render(browser, {'url': url, 'title': title}, crawl=False)
-        final = urlsplit(browser.current_url)
-        if (final.scheme, final.netloc) != (origin.scheme, origin.netloc) or not final.path.startswith(prefix):
-            raise ExtractionError('incomplete_contents', 'Chapter redirected outside the work')
+        key = hashlib.sha256(json.dumps([EXTRACTOR_VERSION, entry['url'], entry.get('request_nonce'), url, title]).encode()).hexdigest()
+        cached = chapter_cache / f'{key}.json'
+        document = None
+        if cached.is_file() and time.time() - cached.stat().st_mtime < 86400:
+            document = load_json(cached, {}).get('document')
+        restored = bool(document)
+        if not document:
+            document = render(browser, {'url': url, 'title': title}, crawl=False)
+            final = urlsplit(browser.current_url)
+            if (final.scheme, final.netloc) != (origin.scheme, origin.netloc) or not final.path.startswith(prefix):
+                raise ExtractionError('incomplete_contents', 'Chapter redirected outside the work')
         body = document.split('<body>', 1)[1].split('</body>', 1)[0]
         if len(body.split()) < 80 or 'only available in the' in body.lower():
             raise ExtractionError('incomplete_contents', f'Chapter unavailable or insufficient text: {title}')
+        if not restored:
+            atomic_json(cached, {'document': document})
         total += len(body.encode())
         if total > maximum:
             raise ExtractionError('incomplete_contents', 'Chapter crawl exceeded the text budget')
@@ -255,6 +317,9 @@ def render_document(browser, entry):
 
 
 def main():
+    for cached in (output / '.chapter-cache').glob('*.json'):
+        if time.time() - cached.stat().st_mtime >= 86400:
+            cached.unlink(missing_ok=True)
     bookmarks = load_json(output / "bookmarks.json", [])
     cached = {entry["id"]: entry for entry in load_json(output / "manifest.json", [])}
     failures = load_json(output / "browser-failures.json", {})
@@ -267,7 +332,7 @@ def main():
         request = requested.get(str(entry["id"]), {})
         retry = request.get('nonce') and request.get('nonce') not in (old.get('request_nonce'), failures.get(str(entry['id']), {}).get('request_nonce'))
         if (old.get("extractor_version") == EXTRACTOR_VERSION or not requires_fresh_render(entry["url"])) and old.get('url') == entry['url'] and old.get('title') == entry['title'] and (output / entry["file"]).is_file() and not (retry and (request.get('action') == 'refresh' or str(entry['id']) in failures)):
-            manifest[entry["id"]] = {**entry, 'render_hash': content_hash(output / entry['file']), 'request_nonce': old.get('request_nonce')}
+            manifest[entry["id"]] = {**entry, 'render_hash': content_hash(output / entry['file']), 'request_nonce': old.get('request_nonce'), 'render_method': old.get('render_method', 'firefox')}
         else:
             if old and (output / old.get('file', '')).is_file():
                 manifest[entry['id']] = old
@@ -289,12 +354,14 @@ def main():
             try:
                 if browser is None:
                     browser = start_browser()
+                entry['request_nonce'] = nonce
                 content = render(browser, entry)
                 path = output / entry["file"]
                 temporary = path.with_suffix(".html.partial")
                 temporary.write_text(content, encoding="utf-8")
                 temporary.replace(path)
-                manifest[entry["id"]] = {**entry, 'render_hash': content_hash(path), 'request_nonce': nonce}
+                method = 'github-readme-api' if 'name="voxloom-source-method" content="github-readme-api"' in content else 'firefox'
+                manifest[entry["id"]] = {**entry, 'render_hash': content_hash(path), 'request_nonce': nonce, 'render_method': method}
                 failures.pop(key, None)
                 atomic_json(output / "manifest.json", list(manifest.values()))
                 print(f"Rendered Linkding bookmark {key} ({len(manifest)}/{len(bookmarks)} ready)", flush=True)
@@ -303,7 +370,7 @@ def main():
                 reason = getattr(error, 'msg', None) or str(error).strip() or type(error).__name__
                 at = time.time()
                 kind = getattr(error, 'kind', 'browser_error')
-                delay = min(RETRY_SECONDS, 300 * 3 ** min(attempt - 1, 4))
+                delay = RETRY_SECONDS if kind == 'source_unavailable' else min(RETRY_SECONDS, 300 * 3 ** min(attempt - 1, 4))
                 failures[key] = {'url': entry['url'], 'at': at, 'next_retry': at + delay, 'attempts': attempt, 'kind': kind, 'reason': reason[:240], 'request_nonce': nonce, 'extractor_version': EXTRACTOR_VERSION}
                 print(f"Firefox bookmark {key} did not produce readable content: {kind}: {reason[:240]}", flush=True)
                 if isinstance(error, WebDriverException) and browser is not None:

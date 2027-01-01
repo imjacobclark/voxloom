@@ -36,7 +36,7 @@ async def embedding_status(command_id):
     return status.status
 
 
-async def prepare_production(notebook_id, episode_profile_name, speaker_profile_name, production):
+async def prepare_production(notebook_id, episode_profile_name, speaker_profile_name, production, source_content=None):
     if not notebook_id:
         raise InvalidInputError('Notebook is required for source-grounded production')
     notebook = await Notebook.get(notebook_id)
@@ -59,12 +59,25 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
     research = [{'title': notes[n].title, 'content': notes[n].content or '', 'note_id': n} for n in note_ids]
     if not any(note['content'].strip() for note in research):
         raise InvalidInputError('Production research notes are empty')
+    primary = []
+    primary_words = 0
+    for source_id in source_ids:
+        if source_id not in external_ids:
+            source = await Source.get(source_id)
+            text = source_content if format_name == 'chapter_companion' and source_content else source.full_text
+            if text:
+                primary_words += len(text.split())
+                # Large books stay in their authoritative Notebook source. The
+                # graph hydrates them once in memory for passage retrieval.
+                inline = len(text) <= 200000 or format_name == 'chapter_companion'
+                primary.append({'title': source.title, 'content': text if inline else '', 'source_id': source_id,
+                                'content_sha256': hashlib.sha256(text.encode()).hexdigest(), 'hydrate': not inline})
     external = []
     for source_id in external_ids:
         source = await Source.get(source_id)
         if source.full_text:
-            external.append({'title': source.title, 'content': source.full_text[:60000], 'source_id': source_id, 'url': next((line.removeprefix('Original URL: ') for line in source.full_text.splitlines() if line.startswith('Original URL: ')), '')})
-    context = json.dumps({'voxloom_chapter_research': research, 'voxloom_external_evidence': external}, ensure_ascii=False)
+            external.append({'title': source.title, 'content': source.full_text, 'source_id': source_id, 'url': next((line.removeprefix('Original URL: ') for line in source.full_text.splitlines() if line.startswith('Original URL: ')), '')})
+    context = json.dumps({'voxloom_chapter_research': research, 'voxloom_primary_evidence': primary, 'voxloom_external_evidence': external}, ensure_ascii=False)
     base = await EpisodeProfile.get_by_name(episode_profile_name)
     speakers = await SpeakerProfile.get_by_name(speaker_profile_name)
     if not base or not speakers:
@@ -78,8 +91,11 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
     focus = (production.get('focus') or '')[:1000]
     from open_notebook.voxloom_dialogue import word_limit
     maximum = word_limit(format_name, length)
-    preferences = json.dumps({'editorial': editorial_model, 'length': length, 'audience': audience, 'focus': focus}, sort_keys=True)
-    name = f'voxloom_production_{format_name}_v5_{mode}_' + hashlib.sha256(preferences.encode()).hexdigest()[:16]
+    if primary_words and primary_words < 1500:
+        maximum = min(maximum, max(300, primary_words * 2))
+        segments = min(segments, max(3, (maximum + 499) // 500))
+    preferences = json.dumps({'editorial': editorial_model, 'length': length, 'audience': audience, 'focus': focus, 'segments': segments, 'maximum': maximum}, sort_keys=True)
+    name = f'voxloom_production_{format_name}_v6_{mode}_' + hashlib.sha256(preferences.encode()).hexdigest()[:16]
     profile = await EpisodeProfile.get_by_name(name)
     if not profile:
         profile = EpisodeProfile(name=name, description=f'Voxloom {format_name} production',
@@ -94,7 +110,7 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
         if mode == 'turbo' and 'VOXLOOM_TURBO_PRODUCTION' not in profile.default_briefing:
             profile.default_briefing += '\nVOXLOOM_TURBO_PRODUCTION'
         await profile.save()
-    provenance = {'production_version': 5, 'editorial_model_id': editorial_model, 'evidence_status': 'supplemented' if external else 'source_only', 'trace_job': production.get('trace_job'), 'turbo_model_id':turbo_model, 'generation_mode':mode, 'notebook_id': str(notebook.id), 'source_ids': source_ids,
+    provenance = {'production_version': 6, 'source_revision': hashlib.sha256(context.encode()).hexdigest(), 'editorial_model_id': editorial_model, 'evidence_status': 'supplemented' if external else 'source_only', 'trace_job': production.get('trace_job'), 'turbo_model_id':turbo_model, 'generation_mode':mode, 'notebook_id': str(notebook.id), 'source_ids': source_ids,
                   'research_note_ids': note_ids, 'external_source_ids': external_ids, 'external_sources': [{k: source[k] for k in ('source_id', 'title', 'url')} for source in external], 'format': format_name, 'length': length, 'audience': audience, 'focus': focus, 'word_limit': maximum}
     return profile.name, speakers.name, context, provenance
 

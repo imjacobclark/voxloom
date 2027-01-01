@@ -84,7 +84,7 @@ edit('api/podcast_service.py', [
     ('            # Validate episode profile exists', '''            if production is not None:
                 from open_notebook.voxloom_production import prepare_production
                 episode_profile_name, speaker_profile_name, content, production = await prepare_production(
-                    notebook_id, episode_profile_name, speaker_profile_name, production
+                    notebook_id, episode_profile_name, speaker_profile_name, production, content
                 )
             # Validate episode profile exists'''),
     ('                "briefing_suffix": briefing_suffix,', '                "briefing_suffix": briefing_suffix,\n                "production": production,'),

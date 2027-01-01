@@ -977,8 +977,13 @@ impl NotebookLibrary {
         let Some(id) = import["id"].as_u64() else { return Ok(()); };
         let failures = read_json(&directory.join("browser-failures.json")).await;
         let failure = &failures[id.to_string()];
-        if matches!(failure["kind"].as_str(), Some("incomplete_repository" | "incomplete_contents" | "access_blocked" | "no_text")) {
-            return Err(error(format!("Primary web source requires a successful render: {}", failure["reason"].as_str().unwrap_or("unavailable"))));
+        let now = chrono::Utc::now();
+        let delay_until = |timestamp: Option<f64>| {
+            let delay = timestamp.map(|value| (value - now.timestamp() as f64).ceil() as i64).unwrap_or(120).clamp(60, 21600);
+            now + chrono::Duration::seconds(delay)
+        };
+        if failure["kind"].as_str().is_some() && failure["url"] == import["url"] {
+            return Err(StageError::deferred(format!("Waiting for primary web source: {}", failure["reason"].as_str().unwrap_or("unavailable")), delay_until(failure["next_retry"].as_f64())));
         }
         let url = import["url"].as_str().unwrap_or_default();
         let needs_refresh = Url::parse(url).ok().is_some_and(|url| {
@@ -988,18 +993,18 @@ impl NotebookLibrary {
         });
         if needs_refresh {
             let manifest = read_json(&directory.join("manifest.json")).await;
-            let fresh = manifest.as_array().is_some_and(|items| items.iter().any(|item| item["id"].as_u64() == Some(id) && item["extractor_version"].as_u64().unwrap_or(0) >= 6));
+            let fresh = manifest.as_array().is_some_and(|items| items.iter().any(|item| item["id"].as_u64() == Some(id) && item["extractor_version"].as_u64().unwrap_or(0) >= 7));
             if !fresh {
-                return Err(error("Waiting for a fresh primary web render before generation"));
+                return Err(StageError::deferred("Waiting for a fresh primary web render before generation", delay_until(None)));
             }
-            let html = tokio::fs::read(directory.join(format!("{id}.html"))).await.map_err(|e| error(e.to_string()))?;
+            let html = tokio::fs::read(directory.join(format!("{id}.html"))).await.map_err(|e| StageError::deferred(format!("Waiting for rendered primary source: {e}"), delay_until(None)))?;
             // Python's JSON serializer places a space after the array comma.
             let metadata = format!("[{}, {}]", serde_json::to_string(&import["url"]).map_err(|e| error(e.to_string()))?, serde_json::to_string(&import["title"]).map_err(|e| error(e.to_string()))?);
             let mut revision = Sha256::new();
             revision.update(metadata.as_bytes());
             revision.update(html);
             if import["revision"].as_str() != Some(hex::encode(revision.finalize()).as_str()) {
-                return Err(error("Waiting for the refreshed primary EPUB to finish importing"));
+                return Err(StageError::deferred("Waiting for the refreshed primary EPUB to finish importing", delay_until(None)));
             }
         }
         Ok(())
@@ -1295,6 +1300,11 @@ fn select_format(book: &Book, chapters: usize, bytes: u64) -> String {
 #[async_trait]
 impl MediaGenerator for LinkedGenerator {
     async fn extract(&self, mut ctx: StageContext<'_>) -> Result<(), StageError> {
+        if let Err(error) = self.library.validate_linkding_primary(ctx.book).await {
+            let trace = crate::pipeline::Step::start(&self.work_root, ctx.job.id, "Primary source recovery", Some("Firefox / public source"), json!({"title":ctx.book.title.as_str()}));
+            trace.finish(json!({"waiting":true,"reason":error.message,"retry_at":error.deferred_until}));
+            return Err(error);
+        }
         self.inner
             .extract(StageContext {
                 job: ctx.job,

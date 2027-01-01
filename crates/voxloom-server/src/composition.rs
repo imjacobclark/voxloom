@@ -481,6 +481,7 @@ pub async fn build(config: Config) -> Result<App, BuildError> {
     let window = ProcessingWindow::new(w.window_start_hour, w.window_end_hour)
         .map_err(|e| BuildError::from(("worker window", e)))?;
     let worker = Worker {
+        work_dir: state.work_dir.clone(),
         reset,
         jobs: s,
         engine,

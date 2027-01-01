@@ -47,6 +47,7 @@ pub enum RepoError {
 pub struct StageError {
     pub message: String,
     pub retryable: bool,
+    pub deferred_until: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl StageError {
@@ -54,13 +55,19 @@ impl StageError {
         Self {
             message: message.into(),
             retryable: true,
+            deferred_until: None,
         }
     }
     pub fn permanent(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             retryable: false,
+            deferred_until: None,
         }
+    }
+    /// An upstream dependency is not ready. Waiting does not spend a generation attempt.
+    pub fn deferred(message: impl Into<String>, until: chrono::DateTime<chrono::Utc>) -> Self {
+        Self { message: message.into(), retryable: true, deferred_until: Some(until) }
     }
 }
 

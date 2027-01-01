@@ -249,6 +249,8 @@ pub enum JobCommand {
         message: String,
         retryable: bool,
     },
+    /// Wait for an upstream dependency without spending a generation attempt.
+    Defer { message: String, until: DateTime<Utc> },
     /// Move a failed job back to the queue. `force` overrides "not retryable" and the attempt budget.
     Retry {
         force: bool,
@@ -268,6 +270,7 @@ impl JobCommand {
             Self::Start => "start",
             Self::Advance => "advance",
             Self::Fail { .. } => "fail",
+            Self::Defer { .. } => "defer",
             Self::Retry { .. } => "retry",
             Self::Cancel => "cancel",
             Self::Recover => "recover",
@@ -361,6 +364,12 @@ impl Job {
                     retryable: *retryable,
                 });
                 self.state = S::Failed;
+            }
+            (JobCommand::Defer { message, until }, s) if s.is_active() => {
+                self.failure = Some(Failure { stage: s, message: message.clone(), retryable: true });
+                self.attempt = self.attempt.saturating_sub(1);
+                self.not_before = Some(*until);
+                self.state = S::Queued;
             }
             (JobCommand::Retry { force, policy }, S::Failed) => {
                 let retryable = self.failure.as_ref().is_some_and(|f| f.retryable);
@@ -580,6 +589,25 @@ mod tests {
         assert!(j.checkpoint.is_done(JobState::Extracting));
         j.apply(JobCommand::Start, now).unwrap();
         assert_eq!(j.attempt, 1);
+    }
+
+    #[test]
+    fn upstream_source_wait_does_not_consume_attempts() {
+        let now = Utc::now();
+        let mut j = job(1);
+        j.apply(JobCommand::Enqueue, now).unwrap();
+        let until = now + chrono::Duration::minutes(10);
+        for _ in 0..3 {
+            j.apply(JobCommand::Start, now).unwrap();
+            j.apply(JobCommand::Defer { message: "Waiting for primary web source".into(), until }, now).unwrap();
+            assert_eq!(j.state, JobState::Queued);
+            assert_eq!(j.attempt, 0);
+            assert_eq!(j.not_before, Some(until));
+            assert!(j.failure.as_ref().unwrap().retryable);
+        }
+        j.apply(JobCommand::Start, until).unwrap();
+        assert_eq!(j.attempt, 1);
+        assert!(j.failure.is_none());
     }
 
     #[test]

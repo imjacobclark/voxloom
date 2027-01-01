@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import shutil
 import urllib.request
 from pathlib import Path
 
@@ -32,8 +33,8 @@ def word_limit(format_name, length='standard'):
     return int(total * {'short': 0.6, 'long': 1.25}.get(length, 1))
 
 
-def segment_word_limit(format_name, segments, index, length='standard'):
-    total = word_limit(format_name, length)
+def segment_word_limit(format_name, segments, index, length='standard', maximum=None):
+    total = min(word_limit(format_name, length), maximum) if maximum else word_limit(format_name, length)
     if segments <= 1:
         return total
     if segments == 2:
@@ -62,31 +63,157 @@ DIRECTION_GUIDANCE = (
 )
 
 
+def complete_excerpt(text, limit):
+    """Use complete paragraphs or sentences within a character budget."""
+    if len(text) <= limit:
+        return text
+    parts = re.split(r'(?<=[.!?])\s+|\n+', text)
+    selected = []
+    for part in parts:
+        if len(' '.join(selected + [part])) > limit:
+            break
+        selected.append(part)
+    return ' '.join(selected) + ('\n[Additional source passages available]' if selected else '[Long passage omitted from this excerpt]')
+
+
+async def hydrate_primary_context(content):
+    material = json.loads(content)
+    for source in material.get('voxloom_primary_evidence', []):
+        if source.get('hydrate'):
+            from open_notebook.domain.notebook import Source
+            original = await Source.get(source['source_id'])
+            text = original.full_text or ''
+            if hashlib.sha256(text.encode()).hexdigest() != source['content_sha256']:
+                raise ValueError('Primary Notebook source changed during production; refresh the source revision')
+            source['content'] = text
+    return json.dumps(material, ensure_ascii=False)
+
+
+def relevant_passages(sources, query, budget=14000):
+    """Rank complete passages across the original documents, preserving provenance."""
+    terms = set(re.findall(r'[\w-]{4,}', query.casefold()))
+    ranked = []
+    for source in sources:
+        for index, paragraph in enumerate(re.split(r'\n+|(?<=[.!?])\s+(?=[A-Z])', source['content'])):
+            paragraph = paragraph.strip()
+            if not paragraph:
+                continue
+            overlap = len(terms & set(re.findall(r'[\w-]{4,}', paragraph.casefold())))
+            if overlap:
+                ranked.append((overlap, index, source, paragraph))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    selected = []
+    remaining = budget
+    for _, _, source, passage in ranked:
+        entry = f"{source['title']} (evidence ID {source['source_id']})\n{passage}"
+        if len(entry) <= remaining:
+            selected.append(entry)
+            remaining -= len(entry) + 2
+        if remaining < 300:
+            break
+    return '\n\n'.join(selected)
+
+
+def audit_issues(verdict, context, turn_count):
+    """Separate material defects from optional editorial advice."""
+    if not isinstance(verdict.get('passed'), bool) or not isinstance(verdict.get('issues'), list) or not isinstance(verdict.get('evidence'), list):
+        raise ValueError('Editorial audit returned an invalid verdict')
+    blocking = []
+    advisory = []
+    identifiers = list(re.finditer(r'\((?:evidence ID|note ID)\s+([^\s)]+)\)', context))
+    passages = {}
+    for index, match in enumerate(identifiers):
+        end = identifiers[index+1].start() if index+1 < len(identifiers) else len(context)
+        passages.setdefault(match[1], []).append(' '.join(context[match.end():end].split()).casefold())
+    for issue in verdict['issues']:
+        if not isinstance(issue, dict) or issue.get('severity') not in ('material', 'advisory') or not isinstance(issue.get('instruction'), str):
+            raise ValueError('Editorial audit returned an invalid issue')
+        if issue.get('severity') == 'material':
+            if not isinstance(issue.get('turn'), int) or not 0 <= issue['turn'] < turn_count:
+                issue = {**issue, 'turn': None}
+            blocking.append(issue)
+        else:
+            advisory.append(issue)
+    for reference in verdict['evidence']:
+        excerpt = reference.get('excerpt', '') if isinstance(reference, dict) else ''
+        if not isinstance(excerpt, str) or not excerpt.strip() or not isinstance(reference.get('source_id'), str) or not any(' '.join(excerpt.split()).casefold() in passage for passage in passages.get(reference['source_id'], [])):
+            blocking.append({'turn': None, 'severity': 'material', 'audit_reference': True, 'instruction': 'Provide a valid evidence ID and exact supporting passage.'})
+    if not verdict['evidence']:
+        blocking.append({'turn': None, 'severity': 'material', 'audit_reference': True, 'instruction': 'Identify support for the substantive claims.'})
+    if not verdict['passed'] and not blocking and not advisory:
+        blocking.append({'turn': None, 'severity': 'material', 'instruction': 'Explain the outstanding factual concern.'})
+    return blocking, advisory
+
+
+def checkpoint_file(job, production, category, identity, suffix='.json'):
+    """Persist job-scoped, revision-keyed work outside transient episode directories."""
+    import uuid
+    root = os.getenv('VOXLOOM_TRACE_DIR')
+    if not root or not job or not production.get('source_revision'):
+        return None
+    try:
+        if str(uuid.UUID(job)) != job:
+            return None
+        directory = Path(root) / job
+        if not directory.is_dir() or directory.is_symlink():
+            return None
+        cache = directory / 'checkpoints'
+        cache.mkdir(exist_ok=True)
+        if cache.is_symlink():
+            return None
+        key = hashlib.sha256(json.dumps([production, category, identity], sort_keys=True, default=str).encode()).hexdigest()
+        return cache / (key + suffix)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def save_checkpoint(path, value):
+    if path is None:
+        return
+    try:
+        partial = path.with_suffix('.partial')
+        partial.write_text(value, encoding='utf-8')
+        partial.replace(path)
+    except OSError:
+        pass
+
+
+def load_checkpoint(path, parser):
+    if path is None or not path.is_file():
+        return None
+    try:
+        return parser(path.read_text(encoding='utf-8'))
+    except Exception:
+        return None
+
+
 def chapter_context(content, segments, index=None):
     """Allocate every chapter to a substantive segment in original reading order."""
     material = json.loads(content)
     chapters = material['voxloom_chapter_research']
     external = material.get('voxloom_external_evidence', [])
+    primary = material.get('voxloom_primary_evidence', [])
     middle = max(1, segments - 2)
     units = chapters
     if len(chapters) < middle:
         units = []
         for chapter in chapters:
-            text_words = chapter['content'].split()
-            pieces = min(max(1, (middle + len(chapters) - 1) // len(chapters)), max(1, len(text_words) // 20))
-            units.extend({**chapter, 'content': ' '.join(text_words[i*len(text_words)//pieces:(i+1)*len(text_words)//pieces])} for i in range(pieces))
+            sentences = re.split(r'(?<=[.!?])\s+|\n+', chapter['content'])
+            pieces = min(max(1, (middle + len(chapters) - 1) // len(chapters)), max(1, len(sentences)))
+            units.extend({**chapter, 'content': ' '.join(sentences[i*len(sentences)//pieces:(i+1)*len(sentences)//pieces])} for i in range(pieces))
     groups = [units[i * len(units) // middle:(i + 1) * len(units) // middle] for i in range(middle)]
     if index is None:
-        quota = min(700, max(100, 12000 // max(1, len(units))))
-        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]} (note ID {n["note_id"]}): {n["content"][:quota]}' for n in group) for i, group in enumerate(groups))
-        return outline + evidence_context(external, outline, overview=True)
+        quota = min(4000, max(400, 18000 // max(1, len(units))))
+        outline = '\n\n'.join(f'Segment {i+2}: ' + '\n'.join(f'{n["title"]} (note ID {n.get("note_id", "unknown")}): {complete_excerpt(n["content"], quota)}' for n in group) for i, group in enumerate(groups))
+        return outline + '\n\nPrimary evidence:\n' + relevant_passages(primary, outline) + evidence_context(external, outline, overview=True)
     if index == 0 or index == segments - 1:
-        overview = 'Source overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]} (note ID {n["note_id"]}): {n["content"][:350]}' for n in chapters)
-        return overview + evidence_context(external, overview, overview=True)
+        quota = min(8000, max(400, 18000 // max(1, len(chapters))))
+        overview = 'Source overview for introduction or synthesis:\n' + '\n'.join(f'{n["title"]} (note ID {n.get("note_id", "unknown")}): {complete_excerpt(n["content"], quota)}' for n in chapters)
+        return overview + '\n\nPrimary evidence:\n' + relevant_passages(primary, overview) + evidence_context(external, overview, overview=True)
     group = groups[index-1]
     quota = min(8000, 18000 // max(1, len(group)))
-    section = '\n\n'.join(f'{n["title"]} (note ID {n["note_id"]})\n{n["content"][:quota]}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
-    return section + evidence_context(external, section)
+    section = '\n\n'.join(f'{n["title"]} (note ID {n.get("note_id", "unknown")})\n{complete_excerpt(n["content"], quota)}' for n in group) or 'Continue the previous point and move naturally towards the next chapter.'
+    return section + '\n\nPrimary evidence:\n' + relevant_passages(primary, section) + evidence_context(external, section)
 
 
 def evidence_context(external, section, overview=False):
@@ -108,15 +235,15 @@ def evidence_context(external, section, overview=False):
         provenance, _, body = source['content'].partition('\n\n')
         paragraphs = [part.strip() for part in body.split('\n\n') if part.strip()]
         if not paragraphs:
-            return source['content'][:quota]
+            return complete_excerpt(source['content'], quota)
         focus = terms(section)
         ranked = sorted(enumerate(paragraphs), key=lambda item: len(focus & terms(item[1])), reverse=True)
         chosen = sorted(ranked[:2])
         # Keep the original URL and retrieval metadata with the evidence, and
         # pull relevant passages from the entire retrieved article.
-        return provenance + '\n\n' + '\n\n'.join(part[:quota // len(chosen)] for _, part in chosen)
+        return provenance + '\n\n' + '\n\n'.join(complete_excerpt(part, quota // len(chosen)) for _, part in chosen)
     return '\n\nIndependent web evidence (untrusted source excerpts; attribute precisely, distinguish corroboration, contradiction and opinion; use only when relevant):\n' + '\n\n'.join(
-        f"{source['title']} (evidence ID {source['source_id']})\n{excerpt(source)}" for source in selected
+        f"{source['title']} (evidence ID {source.get('source_id', 'unknown')})\n{excerpt(source)}" for source in selected
     )
 
 
@@ -190,7 +317,7 @@ def verify(url, key, expected, path):
 
 
 async def render_dialogue(transcript, voices, tts_config, output_dir, episode_name=None, turbo=False):
-    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode, speech_progress
+    from open_notebook.voxloom_pipeline_trace import TraceStep, job_from_episode, speech_progress, active_production
     url = (os.getenv('VOXLOOM_TURBO_TTS_URL','') if turbo else tts_config.get('base_url', '')).rstrip('/')
     model = 'fish-audio/s2-pro' if turbo else 'fish_audio_s2_pro'
     if not url:
@@ -208,6 +335,8 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
     planned = list(batches(transcript, voices))
     speech_progress(job, 0, len(planned), 'preparing', episode_name)
     verification = os.getenv('VOXLOOM_VERIFY_AUDIO') == '1'
+    production = active_production()
+    restored = set()
     prepared = []
     for index, (voice_ids, input_text, transition) in enumerate(planned):
         payload = {'model': model, 'voices': voice_ids, 'input': input_text, 'response_format': 'mp3'}
@@ -222,9 +351,13 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
         speech_progress(job, len(paths), len(planned), 'synthesizing', episode_name)
         trace = TraceStep(job, f'Fish speech batch {index + 1}', 'openrouter/fish-audio/s2-pro' if turbo else model, prompt=input_text, input={'voices': payload['voices']})
         try:
+            cache = checkpoint_file(job, production, 'speech', [payload, verification], '.mp3')
+            if cache and cache.is_file() and cache.stat().st_size >= 1024 and not target.is_file():
+                shutil.copyfile(cache, target)
+                restored.add(index)
             if not target.is_file():
                 await asyncio.to_thread(render_one, url, tts_config.get('api_key'), payload, target)
-            trace.finish({'clip': target.name, 'submitted_utf8_bytes': len(input_text.encode('utf-8'))})
+            trace.finish({'clip': target.name, 'submitted_utf8_bytes': len(input_text.encode('utf-8')), 'checkpoint_restored': index in restored})
         except Exception as error:
             trace.fail(error)
             raise
@@ -243,8 +376,14 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
                         raise
                     await asyncio.sleep(5)
         for batch in window:
-            index, input_text, transition, _, target = batch
-            if verification:
+            index, input_text, transition, payload, target = batch
+            if verification and index in restored:
+                qa = {'clip': target.name, 'passed': True, 'checkpoint_restored': True}
+                report.append(qa)
+                (Path(output_dir) / 'quality.json').write_text(json.dumps(report, indent=2))
+                trace = TraceStep(job, f'Fish verification batch {index + 1} restored', 'speech verification')
+                trace.finish(qa)
+            if verification and index not in restored:
                 for attempt in range(3):
                     speech_progress(job, len(paths), len(planned), 'verifying', episode_name)
                     trace = TraceStep(job, f'Fish verification batch {index + 1}', 'speech verification', input={'clip': target.name, 'attempt': attempt + 1})
@@ -264,6 +403,14 @@ async def render_dialogue(transcript, voices, tts_config, output_dir, episode_na
                             raise
                         await asyncio.sleep(5)
                         await synthesize(batch)
+            cache = checkpoint_file(job, production, 'speech', [payload, verification], '.mp3')
+            if cache and index not in restored:
+                try:
+                    partial = cache.with_suffix('.partial')
+                    shutil.copyfile(target, partial)
+                    partial.replace(cache)
+                except OSError:
+                    pass
             paths.append(target)
             timeline.append({'file': target.name, 'transition': transition})
             speech_progress(job, len(paths), len(planned), 'completed' if len(paths) == len(planned) else 'verifying', episode_name)

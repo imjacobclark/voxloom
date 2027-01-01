@@ -88,10 +88,13 @@ with tempfile.TemporaryDirectory() as directory:
     payloads = []
     def fake_render(url, key, payload, target):
         payloads.append(payload)
-        target.write_bytes(b'fixture')
-    with patch.dict(sys.modules, {'open_notebook.voxloom_pipeline_trace': native_trace}), patch.dict(os.environ, {'VOXLOOM_TRACE_DIR': str(root), 'VOXLOOM_TURBO_TTS_URL':'http://fixture/v1', 'VOXLOOM_VERIFY_AUDIO':'1'}), patch.object(dialogue, 'render_one', side_effect=fake_render), patch.object(dialogue, 'verify', return_value={'passed': True}):
-        with native_trace.production_context({'trace_job':job,'format':'brief'}):
+        target.write_bytes(b'fixture' * 200)
+    with patch.dict(sys.modules, {'open_notebook.voxloom_pipeline_trace': native_trace}), patch.dict(os.environ, {'VOXLOOM_TRACE_DIR': str(root), 'VOXLOOM_TURBO_TTS_URL':'http://fixture/v1', 'VOXLOOM_VERIFY_AUDIO':'1'}), patch.object(dialogue, 'render_one', side_effect=fake_render), patch.object(dialogue, 'verify', return_value={'passed': True}) as verify_mock:
+        with native_trace.production_context({'trace_job':job,'format':'brief','source_revision':'fixture'}):
             asyncio.run(dialogue.render_dialogue(turns, {'Alex':'af_heart','Jamie':'am_michael'}, {}, root/'episode', str(uuid.uuid4()), turbo=True))
+            asyncio.run(dialogue.render_dialogue(turns, {'Alex':'af_heart','Jamie':'am_michael'}, {}, root/'retry', str(uuid.uuid4()), turbo=True))
+        assert len(payloads) == verify_mock.call_count == 1
+        assert json.loads((root/'retry'/'quality.json').read_text())[0]['checkpoint_restored']
     assert all(payload['voxloom_job'] == job for payload in payloads)
     progress = json.loads((root/job/'speech-progress').read_text())
     assert progress['completed'] == progress['total'] == len(payloads) and progress['percent'] == 100
@@ -130,6 +133,39 @@ assert "https://example.org/replication" in section and "findings differ" in sec
 assert "Unrelated subject" not in section
 assert "Independent web evidence" in dialogue.chapter_context(balanced, 3)
 print("Verified independent evidence remains distinct from primary chapter order and relevant passages retain provenance.")
+
+# The prior 350-character overview cut assertions off mid-sentence, leading
+# the audit to reject correct descriptions of authentication and architecture.
+primary = 'Authentication uses SSH keys. No separate password is required. The architecture runs Linux in WebAssembly.'
+context = json.dumps({
+    'voxloom_chapter_research': [{'title':'Computer service', 'note_id':'note:fixture', 'content':'Background. ' * 35 + 'Authentication uses SSH keys. The architecture runs Linux in WebAssembly.'}],
+    'voxloom_primary_evidence': [{'title':'Original service documentation','source_id':'source:primary','content':primary}],
+    'voxloom_external_evidence': [{'title':'Secondary report','source_id':'source:secondary','content':'The service uses a remote shell.'}],
+})
+overview = dialogue.chapter_context(context, 3, 0)
+assert 'The architecture runs Linux in WebAssembly.' in overview
+assert 'source:primary' in overview and 'Authentication uses SSH keys.' in overview
+advice = {'severity':'advisory','turn':0,'instruction':'Consider a shorter introduction'}
+evidence = {'claim':'SSH keys authenticate','source_id':'source:primary','excerpt':'Authentication uses SSH keys.'}
+assert dialogue.audit_issues({'passed':False,'issues':[advice],'evidence':[evidence]}, overview, 2) == ([], [advice])
+# Unsupported superlatives and a contradictory series count remain blocking.
+for instruction in ['The evidence does not establish that beginners struggle most.', 'The author gives five chapters, not six.']:
+    issue = {'severity':'material','turn':1,'instruction':instruction}
+    assert dialogue.audit_issues({'passed':False,'issues':[issue],'evidence':[evidence]}, overview, 2)[0] == [issue]
+wrong_reference = {**evidence, 'source_id':'source:secondary'}
+assert dialogue.audit_issues({'passed':True,'issues':[],'evidence':[wrong_reference]}, overview, 2)[0]
+assert dialogue.segment_word_limit('deep_dive', 3, 1, maximum=500) == 275
+with tempfile.TemporaryDirectory() as directory:
+    job = str(uuid.uuid4())
+    (Path(directory)/job).mkdir()
+    with patch.dict(os.environ, {'VOXLOOM_TRACE_DIR':directory}):
+        production = {'source_revision':'a','generation_mode':'local'}
+        saved = dialogue.checkpoint_file(job, production, 'segment', 'outline')
+        dialogue.save_checkpoint(saved, '{"approved":true}')
+        assert dialogue.load_checkpoint(saved, json.loads) == {'approved':True}
+        assert dialogue.checkpoint_file(job, {**production,'source_revision':'b'}, 'segment', 'outline') != saved
+        assert dialogue.checkpoint_file(job, {**production,'generation_mode':'turbo'}, 'segment', 'outline') != saved
+print('Verified complete primary evidence, advisory vs material audit issues, source attribution and revision-keyed recovery.')
 
 pcm = b'\x01\x00' * 16000
 def verify_request(request, timeout):

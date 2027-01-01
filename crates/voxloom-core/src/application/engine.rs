@@ -171,6 +171,13 @@ impl Engine {
 
     async fn fail(&self, job: &mut Job, error: StageError) -> Result<(), RepoError> {
         let stage = job.state;
+        if let Some(until) = error.deferred_until {
+            info!(stage = %stage, %until, "Waiting for dependency: {}", error.message);
+            job.apply(JobCommand::Defer { message: error.message, until }, self.clock.now())
+                .map_err(|e| RepoError::Backend(e.to_string()))?;
+            *job = self.jobs.save(job).await?;
+            return Ok(());
+        }
         warn!(stage = %stage, retryable = error.retryable, "stage failed: {}", error.message);
         job.apply(
             JobCommand::Fail {

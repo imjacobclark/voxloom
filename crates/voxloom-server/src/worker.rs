@@ -1,6 +1,7 @@
 //! Background job runner: claims queued jobs and drives them with bounded concurrency.
 
 use std::sync::Arc;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Timelike;
@@ -9,7 +10,8 @@ use tokio::task::JoinSet;
 use tracing::{info, warn};
 use voxloom_core::application::{Engine, JobService};
 use voxloom_core::domain::configuration::ProcessingWindow;
-use voxloom_core::ports::{Clock, JobRepository};
+use voxloom_core::domain::workflow::{JobCommand, JobState};
+use voxloom_core::ports::{Clock, JobFilter, JobRepository};
 
 pub struct Worker {
     pub reset: Arc<crate::reset::ResetControl>,
@@ -22,11 +24,41 @@ pub struct Worker {
     pub window: ProcessingWindow,
     pub wake: Arc<Notify>,
     pub grace: Duration,
+    pub work_dir: PathBuf,
 }
 
 impl Worker {
+    async fn recover_legacy_failures(&self) -> Result<(), voxloom_core::errors::CoreError> {
+        let mut failed = Vec::new();
+        for offset in (0..).step_by(500) {
+            let page = self.jobs.list(&JobFilter { states: vec![JobState::Failed], limit: Some(500), offset: Some(offset), ..Default::default() }).await?;
+            let complete = page.len() < 500;
+            failed.extend(page);
+            if complete { break; }
+        }
+        for mut job in failed {
+            let recoverable = job.failure.as_ref().is_some_and(|failure| {
+                failure.message.contains("Editorial evidence audit failed after two revisions")
+                    || failure.message.starts_with("Primary web source requires a successful render")
+                    || failure.message.starts_with("Waiting for a fresh primary web render")
+                    || failure.message.starts_with("Waiting for the refreshed primary EPUB")
+            });
+            if !recoverable || job.cancel_requested || job.checkpoint.get("recovery_v6").is_some() {
+                continue;
+            }
+            job.apply(JobCommand::Retry { force: true, policy: self.service.policy }, self.clock.now())?;
+            job.checkpoint.set("recovery_v6", "true");
+            self.jobs.save(&job).await?;
+            info!(job = %job.id, "Requeued legacy editorial or source failure");
+        }
+        Ok(())
+    }
+
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) {
         if !self.reset.paused() {
+            if let Err(error) = self.recover_legacy_failures().await {
+                warn!(%error, "Legacy failure recovery could not finish");
+            }
             match self.service.recover_interrupted().await {
                 Ok(0) => {}
                 Ok(n) => info!(
@@ -59,8 +91,14 @@ impl Worker {
                     match self.jobs.claim_next(now).await {
                         Ok(Some(job)) => {
                             let engine = self.engine.clone();
+                            let jobs = self.jobs.clone();
+                            let checkpoints = voxloom_adapters::pipeline::root(&self.work_dir).join(job.id.to_string()).join("checkpoints");
                             running.spawn(async move {
+                                let id = job.id;
                                 engine.run(job).await;
+                                if jobs.get(&id).await.ok().flatten().is_some_and(|job| job.state == JobState::Completed) {
+                                    let _ = tokio::fs::remove_dir_all(checkpoints).await;
+                                }
                                 drop(guard);
                                 drop(permit);
                             });
