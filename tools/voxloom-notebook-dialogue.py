@@ -50,9 +50,15 @@ def episode_segment_budget(format_name, segments, index, length, maximum, used):
     if remaining <= 0:
         raise ValueError('Episode word budget exhausted')
     left = segments - index
-    reserve = min(100, remaining // max(1, left * 2)) * (left - 1)
-    soft = min(remaining, max(segment_word_limit(format_name, segments, index, length, maximum), min(100, remaining // left)))
-    return soft, max(soft, remaining - reserve)
+    if left == 1:
+        return remaining, remaining
+    # Reserve a meaningful share of the budget for every remaining segment.
+    # Earlier segments may use spare words, but cannot starve the conclusion.
+    floor = min(100, remaining // left)
+    reserve = floor * (left - 1)
+    weights = [max(1, segment_word_limit(format_name, segments, i, length, maximum)) for i in range(index, segments)]
+    soft = min(remaining - reserve, max(floor, remaining * weights[0] // sum(weights)))
+    return soft, min(remaining - reserve, max(soft, soft * 5 // 4))
 
 
 def spoken_words(transcript):

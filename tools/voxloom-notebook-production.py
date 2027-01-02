@@ -93,7 +93,7 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
     maximum = word_limit(format_name, length)
     if primary_words and primary_words < 1500:
         maximum = min(maximum, max(300, primary_words * 2))
-        segments = min(segments, max(2, (maximum + 249) // 250))
+        segments = min(segments, max(3, (maximum + 249) // 250))
     preferences = json.dumps({'editorial': editorial_model, 'length': length, 'audience': audience, 'focus': focus, 'segments': segments, 'maximum': maximum}, sort_keys=True)
     name = f'voxloom_production_{format_name}_v7_{mode}_' + hashlib.sha256(preferences.encode()).hexdigest()[:16]
     profile = await EpisodeProfile.get_by_name(name)

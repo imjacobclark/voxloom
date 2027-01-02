@@ -32,3 +32,20 @@
 +            os.replace(plan_path + '.partial', plan_path)
          blocks_current['blocks'] = blocks
          session['blocks_current'] = blocks_current
+--- a/lib/classes/non_text_filter.py
++++ b/lib/classes/non_text_filter.py
+@@ -339,11 +339,12 @@
+                     # FIX: a single alphabetic word carrying sentence-ending
+                     # punctuation ("Ten?", "Really?!?", "Well...") is a valid
+                     # spoken interjection, not noise. Real noise (lone digits,
+-                    # stray symbols) contains no letters at all.
++                    # stray symbols) contains no letters at all. A standalone
++                    # four-digit citation year is part of the source, however.
+                     if not (
+                         any(c.isalpha() for c in real_words[0])
+                         and any(c in hard for c in s)
+-                    ):
++                    ) and not re.fullmatch(r'(?:1[0-9]|20)\d{2}[.!?]', s):
+                         continue
+             kept.append(s)
+         return ' '.join(kept)

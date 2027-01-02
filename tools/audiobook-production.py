@@ -25,6 +25,9 @@ def words(text):
     text = re.sub(r'\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b', lambda m: ''.join(m.group().split()), text)
     text = re.sub(r'\b(?:[A-Z]\s+)+[A-Z]\b', lambda m: ''.join(m.group().split()), text)
     text = text.replace('%', ' percent ').replace('&', ' and ')
+    text = re.sub(r'(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])', ' ', text)
+    text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
+    text = re.sub(r'\bvs\b', 'versus', text, flags=re.I)
     digit_names = ['zero','one','two','three','four','five','six','seven','eight','nine','ten','eleven','twelve','thirteen','fourteen','fifteen','sixteen','seventeen','eighteen','nineteen']
     tens = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety']
     def number(value):
@@ -37,8 +40,27 @@ def words(text):
         if value < 1000000:
             return number(value//1000) + ' thousand' + (' ' + number(value%1000) if value%1000 else '')
         return ' '.join(digit_names[int(char)] for char in str(value))
-    text = re.sub(r'\b\d{1,9}\b', lambda m: number(int(m.group())), text)
-    return re.findall(r'\w+', text.casefold().replace('sequel', 'sql'))
+    def decimal(match):
+        whole, fraction = match.group().split('.')
+        if not any(d != '0' for d in fraction):
+            fraction = ''
+        return number(int(whole)) + (' point ' + ' '.join(digit_names[int(d)] for d in fraction) if fraction else '')
+    text = re.sub(r'\b\d{1,9}\.\d+\b', decimal, text)
+    def integer(match):
+        raw = match.group()
+        value = int(raw)
+        if len(raw) > 1 and raw.startswith('0'):
+            return ' '.join(digit_names[int(d)] for d in raw)
+        if 2010 <= value <= 2099:
+            return 'twenty ' + number(value % 100)
+        return number(value)
+    text = re.sub(r'\b\d{1,9}\b', integer, text)
+    text = text.casefold().replace('sequel', 'sql')
+    text = re.sub(r'\barxiv\b', 'archive', text)
+    text = re.sub(r'\bgenai\b', 'gen ai', text)
+    text = re.sub(r'\btwo thousand(?: and)? (twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)\b', r'twenty \1', text)
+    text = re.sub(r'\b(hundred|thousand)[\s,]+and[\s,]+(?=one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)', r'\1 ', text)
+    return re.findall(r'\w+', text)
 
 
 def alignment(expected, actual):

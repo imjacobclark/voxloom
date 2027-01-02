@@ -85,12 +85,23 @@ soft, hard = dialogue.episode_segment_budget('brief', 3, 0, 1, 334, 0)
 assert soft <= hard and hard >= 111
 _, final = dialogue.episode_segment_budget('brief', 3, 2, 1, 334, 220)
 assert final == 114
+for total in (300, 334, 650):
+    used = 0
+    for index in range(3):
+        target, limit = dialogue.episode_segment_budget('brief', 3, index, 'standard', total, used)
+        assert 100 <= target <= limit
+        used += limit
+    assert used <= total
 catalog = dialogue.evidence_catalog({'voxloom_primary_evidence': [{'source_id':'source:1','title':'Primary','content':'The system’s original evidence is available.'}]}, 'unrelated terms')
 assert catalog['P001']['source_id'] == 'source:1'
 resolved, invalid = dialogue.resolve_evidence([{'passage_id':'P001', 'claim':'A claim'}, {'excerpt':"The system's original evidence"}], catalog)
 assert len(resolved) == 2 and not invalid
 quality = load('audiobook_quality', ROOT / 'tools/audiobook-production.py')
 assert quality.words('T H E 42%') == quality.words('THE forty two percent')
+assert quality.words('Handout19, 3.8 MB, 2026.') == quality.words('Handout nineteen, three point eight M B, twenty twenty-six.')
+assert quality.words('35275') == quality.words('thirty-five thousand, two hundred and seventy-five')
+assert quality.words('2026') == quality.words('two thousand and twenty-six')
+assert quality.words('arXiv:2607.00533') != quality.words('arXiv:2607.533')
 expected_words = [f'word{i}' for i in range(100)]
 assert quality.alignment(expected_words, expected_words)['coverage'] == 1
 shortened = quality.alignment(expected_words, expected_words[:40]+expected_words[60:])
