@@ -104,10 +104,20 @@ impl MediaGenerator for TracedGenerator {
             json!({"kind":ctx.job.kind.as_str(),"profile":ctx.profile.id.to_string(),"attempt":ctx.job.attempt}),
         );
         let result = self.inner.generate(ctx).await;
+        let directory = self.work.join(job.to_string());
+        if let Some(report) = std::fs::read(directory.join("audiobook-quality.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<Vec<Value>>(&raw).ok())
+        {
+            for chapter in report {
+                Step::start(&self.work, job,
+                    &format!("Audiobook chapter {} transcript verification", chapter["chapter"]),
+                    Some("Speech verification"), Value::Null).finish(chapter);
+            }
+        }
         if let Err(e) = &result {
             step.fail(&e.message);
         } else {
-            let directory = self.work.join(job.to_string());
             let mastering = std::fs::read(directory.join("mastering.json"))
                 .ok()
                 .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok());

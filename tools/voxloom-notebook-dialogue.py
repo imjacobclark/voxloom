@@ -44,6 +44,17 @@ def segment_word_limit(format_name, segments, index, length='standard', maximum=
     return int(total * (0.12 if index == 0 else 0.18 if index == segments - 1 else 0.70 / (segments - 2)))
 
 
+def episode_segment_budget(format_name, segments, index, length, maximum, used):
+    total = min(word_limit(format_name, length), maximum or word_limit(format_name, length))
+    remaining = total - used
+    if remaining <= 0:
+        raise ValueError('Episode word budget exhausted')
+    left = segments - index
+    reserve = min(100, remaining // max(1, left * 2)) * (left - 1)
+    soft = min(remaining, max(segment_word_limit(format_name, segments, index, length, maximum), min(100, remaining // left)))
+    return soft, max(soft, remaining - reserve)
+
+
 def spoken_words(transcript):
     return sum(len(re.sub(r'\[[^]]*\]', '', turn.dialogue).split()) for turn in transcript)
 
@@ -114,7 +125,60 @@ def relevant_passages(sources, query, budget=14000):
     return '\n\n'.join(selected)
 
 
-def audit_issues(verdict, context, turn_count):
+def evidence_catalog(material, query):
+    """Select source passages with stable short IDs and authoritative source metadata."""
+    terms = set(re.findall(r'\w{4,}', query.casefold()))
+    catalog = {}
+    groups = [(material.get('voxloom_primary_evidence', []), 18000, 'source_id'),
+              (material.get('voxloom_chapter_research', []), 8000, 'note_id'),
+              (material.get('voxloom_external_evidence', []), 7000, 'source_id')]
+    for sources, budget, id_key in groups:
+        ranked = []
+        for source in sources:
+            for index, paragraph in enumerate(re.split(r'\n+|(?<=[.!?])\s+(?=[A-Z])', source['content'])):
+                paragraph = paragraph.strip()
+                if not paragraph or len(paragraph) > 4000:
+                    continue
+                overlap = len(terms & set(re.findall(r'\w{4,}', paragraph.casefold())))
+                ranked.append((overlap, index, source, paragraph))
+        ranked.sort(key=lambda item: (-item[0], item[1], item[2].get(id_key, '')))
+        for _, _, source, paragraph in ranked:
+            source_id = source.get(id_key)
+            if not source_id or len(paragraph) + 120 > budget:
+                continue
+            identity = f'P{len(catalog)+1:03d}'
+            if not any(entry['source_id'] == source_id and entry['excerpt'] == paragraph for entry in catalog.values()):
+                catalog[identity] = {'source_id': source_id, 'title': source['title'], 'excerpt': paragraph}
+                budget -= len(paragraph) + 120
+    return catalog
+
+
+def normalize_evidence(text):
+    import unicodedata
+    return ' '.join(re.findall(r'\w+', unicodedata.normalize('NFKC', text).casefold()))
+
+
+def resolve_evidence(references, catalog):
+    """Resolve cited passage IDs to exact original excerpts, never generated quotes."""
+    resolved, invalid = [], []
+    for reference in references:
+        if not isinstance(reference, dict):
+            invalid.append(reference)
+            continue
+        passage_id = reference.get('passage_id')
+        if not isinstance(passage_id, str) or passage_id not in catalog:
+            excerpt = reference.get('excerpt')
+            quote = normalize_evidence(excerpt) if isinstance(excerpt, str) else ''
+            matches = [key for key, passage in catalog.items() if len(quote.split()) >= 4 and quote in normalize_evidence(passage['excerpt'])]
+            if len(matches) != 1:
+                invalid.append(reference)
+                continue
+            passage_id = matches[0]
+        resolved.append({**catalog[passage_id], 'passage_id': passage_id, 'claim': reference.get('claim', '')})
+    return resolved, invalid
+
+
+def audit_issues(verdict, context, turn_count, catalog=None):
     """Separate material defects from optional editorial advice."""
     if not isinstance(verdict, dict) or not isinstance(verdict.get('passed'), bool) or not isinstance(verdict.get('issues'), list) or not isinstance(verdict.get('evidence'), list):
         raise ValueError('Editorial audit returned an invalid verdict')
@@ -134,7 +198,12 @@ def audit_issues(verdict, context, turn_count):
             blocking.append(issue)
         else:
             advisory.append(issue)
-    for reference in verdict['evidence']:
+    if catalog is not None:
+        resolved, invalid = resolve_evidence(verdict['evidence'], catalog)
+        verdict['evidence'] = resolved
+        if invalid:
+            blocking.append({'turn': None, 'severity': 'material', 'audit_reference': True, 'instruction': 'Select the exact supporting passage IDs from the supplied catalogue.'})
+    for reference in verdict['evidence'] if catalog is None else []:
         excerpt = reference.get('excerpt', '') if isinstance(reference, dict) else ''
         if not isinstance(excerpt, str) or not excerpt.strip() or not isinstance(reference.get('source_id'), str) or not any(' '.join(excerpt.split()).casefold() in passage for passage in passages.get(reference['source_id'], [])):
             blocking.append({'turn': None, 'severity': 'material', 'audit_reference': True, 'instruction': 'Provide a valid evidence ID and exact supporting passage.'})

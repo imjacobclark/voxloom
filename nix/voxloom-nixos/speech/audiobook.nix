@@ -116,6 +116,8 @@ let
     ''}
     export VOXLOOM_TRACE_JOB=$(${pkgs.coreutils}/bin/basename "$(${pkgs.coreutils}/bin/dirname "$output")")
     export VOXLOOM_TRACE_DIR="$(${pkgs.coreutils}/bin/dirname "$(${pkgs.coreutils}/bin/dirname "$output")")/.pipeline-traces"
+    export VOXLOOM_NARRATION_PLAN="$(${pkgs.coreutils}/bin/dirname "$output")/narration-plan.json"
+    export VOXLOOM_NARRATION_REPAIR="$(${pkgs.coreutils}/bin/dirname "$output")/narration-repair.json"
     CUDA_VISIBLE_DEVICES=${lib.escapeShellArg fish.gpuUuid} convert "$1" "$2" "$3" CUDA
     if ! has_audio "$2"; then
       echo "ebook2audiobook did not produce an M4B; completed sentences will be resumed" >&2

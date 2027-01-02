@@ -62,6 +62,87 @@ def save(path, value):
     partial.replace(path)
 
 
+def download(api, endpoint, destination):
+    request = Request(api.base + endpoint, headers={'Authorization': 'Bearer ' + api.token})
+    with urlopen(request, timeout=900) as response, destination.open('wb') as output:
+        shutil.copyfileobj(response, output)
+
+
+def audit_published_audiobooks(bookorbit, shelf, db, work, archive, libraries, progress, scope=None):
+    """Preserve independent evidence from published audio before the destructive reset."""
+    verify_url = os.getenv('VOXLOOM_RESET_VERIFY_URL')
+    if not verify_url:
+        return
+    def load_helper(name, filename):
+        spec = importlib.util.spec_from_file_location(name, Path(os.environ['VOXLOOM_PRODUCTION_TOOLS']) / filename)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    extraction = load_helper('chapter_extraction', 'extract-epub-chapters.py')
+    quality = load_helper('audiobook_quality', 'audiobook-production.py')
+    report_path = archive / 'published-audiobook-audit.json'
+    reports = json.loads(report_path.read_text()) if report_path.exists() else {}
+    query = 'SELECT media.body, books.external_id FROM media JOIN books ON media.book_id=books.id'
+    if scope:
+        query += ' WHERE books.source=? AND books.external_id=?'
+    for body, external in db.execute(query, scope or ()):
+        media = json.loads(body)
+        published = media['published']
+        item_id = published.get('target_item_id')
+        if media['kind'] != 'audiobook' or published.get('target') != 'audiobookshelf' or not item_id or item_id in reports:
+            continue
+        item = shelf.request(f'/api/items/{item_id}?expanded=1')
+        if not item:
+            reports[item_id] = {'status':'unavailable', 'reason':'Published library item no longer exists'}
+            save(report_path, reports)
+            continue
+        if item.get('libraryId') != libraries[0]:
+            raise RuntimeError('Refusing to audit a recording outside the Voxloom audiobook library')
+        progress('Auditing existing audiobook: ' + str(item.get('media', {}).get('metadata', {}).get('title', item_id)))
+        trace_dir = work / '.pipeline-traces' / media['job_id']
+        traces = sorted((json.loads(path.read_text()) for path in trace_dir.glob('*.json')), key=lambda step: step.get('started_at', ''))
+        previous = [step.get('output') for step in traces if step.get('stage', '').startswith('Audiobook chapter ') and step.get('status') == 'completed']
+        mastered = next((step.get('output') for step in reversed(traces) if step.get('stage') == 'Audiobook mastering'), None)
+        if mastered and mastered.get('production_version', 0) >= 4 and previous and all(chapter.get('passed') for chapter in previous):
+            reports[item_id] = {'status':'previously_verified', 'mastering':mastered, 'chapters':previous}
+            save(report_path, reports)
+            continue
+        submitted = ' '.join(str(step.get('prompt') or '') for step in traces if step.get('stage') == 'Audiobook speech passage' and step.get('status') == 'completed')
+        with tempfile.TemporaryDirectory(dir=archive) as directory:
+            directory = Path(directory)
+            source_text = ''
+            source_status = 'unavailable'
+            if re.fullmatch(r'\d+:\d+', external):
+                book = bookorbit.request('/api/v1/books/' + external.split(':')[1]) or {}
+                ebook = next((file for file in book.get('files', []) if file.get('format') == 'epub'), None)
+                if ebook:
+                    epub = directory / 'source.epub'
+                    download(bookorbit, f'/api/v1/books/files/{ebook["id"]}/download', epub)
+                    chapters, _ = extraction.extract(epub)
+                    source_text = '\n\n'.join(chapter[2] for chapter in chapters)
+                    source_status = 'current_bookorbit_epub'
+            actual, duration, chapter_count = [], 0.0, 0
+            for index, audio in enumerate(item.get('media', {}).get('audioFiles', [])):
+                path = directory / f'audio-{index}'
+                download(shelf, f'/api/items/{item_id}/file/{audio["ino"]}/download', path)
+                probe = quality.probe_audio(os.environ['VOXLOOM_FFPROBE'], path)
+                length = float(probe['format']['duration'])
+                duration += length
+                chapter_count += len(probe.get('chapters', []))
+                actual.append(quality.transcribe_interval(os.environ['VOXLOOM_FFMPEG'], verify_url, path, 0, length, directory/'verification.wav'))
+            if not actual:
+                raise RuntimeError('Published audiobook has no accessible audio files for verification')
+            source, planned, heard = quality.words(source_text), quality.words(submitted), quality.words(' '.join(actual))
+            reports[item_id] = {'status':'audited', 'source_status':source_status,'job_id':media['job_id'],
+                                'duration_seconds':round(duration,3),'chapter_count':chapter_count,
+                                'source_to_submitted':quality.alignment(source,planned),
+                                'submitted_to_audio':quality.alignment(planned,heard),
+                                'source_to_audio':quality.alignment(source,heard),
+                                'audio_words_per_minute':round(len(heard)*60/duration,1) if duration else None,
+                                'actual_transcript':' '.join(actual)}
+            save(report_path, reports)
+
+
 def remove(path):
     if path.is_symlink():
         path.unlink()
@@ -327,6 +408,7 @@ def reconcile_article(config):
                     with closing(sqlite3.connect(archive / 'catalogue.sqlite')) as destination:
                         db.backup(destination)
                     save(inventory_path, inventory)
+                audit_published_audiobooks(bookorbit, shelf, db, work, archive, config['abs_libraries'], lambda message: print(message, flush=True), scope)
                 # The maintenance gate has drained running jobs. Retire old
                 # pending jobs even if an integration delete fails mid-retry.
                 with db:
@@ -423,6 +505,7 @@ def main(config):
                 progress('Identifying generated media and Notebook sources')
                 inventory = {'notebook': notebook_inventory(notebook, db, state), 'media': media_inventory(bookorbit, shelf, db, state, config['abs_libraries'], config.get('output_dirs', []))}
                 save(inventory_path, inventory)
+            audit_published_audiobooks(bookorbit, shelf, db, work, archive, config['abs_libraries'], progress)
             managed = inventory['notebook']
             progress('Stopping generated Notebook commands and episodes')
             notebook.request('/voxloom/reset', 'POST', {'sources': managed['sources'], 'notes': managed['notes']}, {'X-Voxloom-Reset-Token': (state / 'reset-auth/key').read_text().strip()})

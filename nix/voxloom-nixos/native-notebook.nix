@@ -47,6 +47,13 @@ let
     export VOXLOOM_LINKER=${../../tools/bookorbit-link-audiobooks.py}
     export VOXLOOM_IMPORTER=${../../tools/import-linkding-epubs.py}
     export CURL=${lib.getExe pkgs.curl}
+    export VOXLOOM_PRODUCTION_TOOLS=${../../tools}
+    export PYTHONPATH=${../../tools}
+    export VOXLOOM_FFMPEG=${pkgs.ffmpeg}/bin/ffmpeg
+    export VOXLOOM_FFPROBE=${pkgs.ffmpeg}/bin/ffprobe
+    ${lib.optionalString (config.services.voxloom.fishAudio.enable && config.services.voxloom.fishAudio.qualityCheck) ''
+      export VOXLOOM_RESET_VERIFY_URL=http://127.0.0.1:${toString config.services.voxloom.fishAudio.port}/v1/audio/verify
+    ''}
     exec ${pkgs.python3}/bin/python3 ${../../tools/reset-library.py} "$@"
   '';
   resetAuth = "/var/lib/${config.services.voxloom.stateDirectoryName}/reset-auth";

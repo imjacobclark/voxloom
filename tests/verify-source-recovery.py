@@ -54,5 +54,12 @@ with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'VOXLOO
         assert calls.count('https://example.org/book/chapter1') == 1
         assert calls.count('https://example.org/book/chapter2') == 2
         assert result.count('data-voxloom-chapter=') == 2
+    cues = [(0, 'The complete public source begins here with spoken words.'), (30, '[Music]'), (60, 'The middle of the source is present with spoken words.'), (110, 'The final public caption is available here.'), (120, '')]
+    assert len(renderer.transcript_blocks(cues, 120)) == 3
+    try:
+        renderer.transcript_blocks(cues[:2], 120)
+        raise AssertionError('Incomplete video captions must be held')
+    except renderer.ExtractionError as error:
+        assert error.kind == 'no_transcript'
 
 print('Verified public README fallback, unavailable repository hold and resumable complete chapter crawl.')

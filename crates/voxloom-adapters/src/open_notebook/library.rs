@@ -985,27 +985,23 @@ impl NotebookLibrary {
         if failure["kind"].as_str().is_some() && failure["url"] == import["url"] {
             return Err(StageError::deferred(format!("Waiting for primary web source: {}", failure["reason"].as_str().unwrap_or("unavailable")), delay_until(failure["next_retry"].as_f64())));
         }
-        let url = import["url"].as_str().unwrap_or_default();
-        let needs_refresh = Url::parse(url).ok().is_some_and(|url| {
-            let path = url.path().trim_end_matches('/');
-            matches!(path.rsplit('/').next(), Some("toc" | "contents" | "table-of-contents" | "toc.html" | "contents.html")) ||
-                (url.host_str() == Some("github.com") && path.trim_start_matches('/').split('/').count() == 2)
-        });
-        if needs_refresh {
-            let manifest = read_json(&directory.join("manifest.json")).await;
-            let fresh = manifest.as_array().is_some_and(|items| items.iter().any(|item| item["id"].as_u64() == Some(id) && item["extractor_version"].as_u64().unwrap_or(0) >= 7));
-            if !fresh {
-                return Err(StageError::deferred("Waiting for a fresh primary web render before generation", delay_until(None)));
-            }
-            let html = tokio::fs::read(directory.join(format!("{id}.html"))).await.map_err(|e| StageError::deferred(format!("Waiting for rendered primary source: {e}"), delay_until(None)))?;
-            // Python's JSON serializer places a space after the array comma.
-            let metadata = format!("[{}, {}]", serde_json::to_string(&import["url"]).map_err(|e| error(e.to_string()))?, serde_json::to_string(&import["title"]).map_err(|e| error(e.to_string()))?);
-            let mut revision = Sha256::new();
-            revision.update(metadata.as_bytes());
-            revision.update(html);
-            if import["revision"].as_str() != Some(hex::encode(revision.finalize()).as_str()) {
-                return Err(StageError::deferred("Waiting for the refreshed primary EPUB to finish importing", delay_until(None)));
-            }
+        // Every old Linkding capture must pass the current completeness gate.
+        let manifest = read_json(&directory.join("manifest.json")).await;
+        let fresh = manifest.as_array().is_some_and(|items| items.iter().any(|item| {
+            item["id"].as_u64() == Some(id) && item["url"] == import["url"] && item["title"] == import["title"]
+                && item["extractor_version"].as_u64().unwrap_or(0) >= 8
+        }));
+        if !fresh {
+            return Err(StageError::deferred("Waiting for a fresh primary web render before generation", delay_until(None)));
+        }
+        let html = tokio::fs::read(directory.join(format!("{id}.html"))).await.map_err(|e| StageError::deferred(format!("Waiting for rendered primary source: {e}"), delay_until(None)))?;
+        // Python's JSON serializer places a space after the array comma.
+        let metadata = format!("[{}, {}]", serde_json::to_string(&import["url"]).map_err(|e| error(e.to_string()))?, serde_json::to_string(&import["title"]).map_err(|e| error(e.to_string()))?);
+        let mut revision = Sha256::new();
+        revision.update(metadata.as_bytes());
+        revision.update(html);
+        if import["revision"].as_str() != Some(hex::encode(revision.finalize()).as_str()) {
+            return Err(StageError::deferred("Waiting for the refreshed primary EPUB to finish importing", delay_until(None)));
         }
         Ok(())
     }

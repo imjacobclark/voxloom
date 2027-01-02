@@ -228,10 +228,16 @@ def main():
     for index, (title, anchor, text) in enumerate(chapters, 1):
         chapter_id = f'{index:03}'
         (target / f'{chapter_id}.txt').write_text(text, encoding='utf-8')
-        manifest.append({'id': chapter_id, 'title': title, 'anchor': anchor, 'file': f'chapters/{chapter_id}.txt', 'sha256': hashlib.sha256(text.encode()).hexdigest()})
+        manifest.append({'id': chapter_id, 'title': title, 'anchor': anchor, 'file': f'chapters/{chapter_id}.txt', 'sha256': hashlib.sha256(text.encode()).hexdigest(), 'words': len(text.split()), 'characters': len(text)})
     (args.output / 'book.txt').write_text('\n\n'.join(text for _, _, text in chapters), encoding='utf-8')
-    (args.output / 'manifest.json').write_text(json.dumps({'version': 1, 'chapters': manifest}, ensure_ascii=False), encoding='utf-8')
     narration_epub(args.output / 'narration.epub', chapters, metadata)
+    roundtrip, _ = extract(args.output / 'narration.epub')
+    if [normalize(text) for _, _, text in roundtrip] != [normalize(text) for _, _, text in chapters]:
+        raise ValueError('Canonical narration EPUB changed the extracted chapter content')
+    with args.epub.open('rb') as source:
+        revision = hashlib.file_digest(source, 'sha256').hexdigest()
+    (args.output / 'manifest.json').write_text(json.dumps({'version': 2, 'source_sha256': revision,
+        'chapters': manifest, 'words': sum(chapter['words'] for chapter in manifest)}, ensure_ascii=False), encoding='utf-8')
 
 
 if __name__ == '__main__':

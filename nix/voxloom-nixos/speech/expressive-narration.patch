@@ -1,6 +1,20 @@
 --- a/lib/core.py
 +++ b/lib/core.py
-@@ -6283,6 +6283,9 @@
+@@ -4557,7 +4557,12 @@
+                 start_sentence = 0
+                 chapter_audio_file = os.path.join(chapters_dir, f'{block_id}.{default_audio_proc_format}')
+                 block_dir = os.path.join(sentences_dir, block_id)
+-                if x < block_resume and not block_changed:
++                repair_path = os.environ.get('VOXLOOM_NARRATION_REPAIR')
++                repair = json.load(open(repair_path, encoding='utf-8')) if repair_path and os.path.isfile(repair_path) else []
++                if block_id in repair:
++                    _reset_chapter_file(block_id)
++                    remove_path(block_dir)
++                elif x < block_resume and not block_changed:
+                     if not os.path.exists(chapter_audio_file):
+                         show_alert(session_id, {'type': 'warning', 'msg': legends['msg_block_audio_missing'].format(block=x)})
+                         _reset_chapter_file(block_id)
+@@ -6283,6 +6288,17 @@
              if sentences_list is None:
                  error = legends['msg_no_sentences_found']
                  return _fail(error)
@@ -8,5 +22,13 @@
 +                from lib.classes.tts_engines.workers.voxloom_narration import group_passages
 +                sentences_list = group_passages(sentences_list)
              block['sentences'] = sentences_list
++        plan_path = os.environ.get('VOXLOOM_NARRATION_PLAN')
++        if plan_path:
++            plan = [{'block': get_sanitized(str(b['id'])),
++                     'sentences': [s for s in b['sentences'] if any(c.isalnum() for c in s.strip())]}
++                    for b in blocks if b['keep'] and b['text'].strip()]
++            with open(plan_path + '.partial', 'w', encoding='utf-8') as plan_file:
++                json.dump(plan, plan_file, ensure_ascii=False)
++            os.replace(plan_path + '.partial', plan_path)
          blocks_current['blocks'] = blocks
          session['blocks_current'] = blocks_current

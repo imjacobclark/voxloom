@@ -81,6 +81,20 @@ with tempfile.TemporaryDirectory() as directory:
 turns = [SimpleNamespace(speaker='Alex', dialogue='[thoughtfully] A test.'), SimpleNamespace(speaker='Jamie', dialogue='[invented direction] Another test.')]
 assert sum(dialogue.segment_word_limit('brief',3,i) for i in range(3)) <= 650
 assert dialogue.spoken_words(turns) == 4
+soft, hard = dialogue.episode_segment_budget('brief', 3, 0, 1, 334, 0)
+assert soft <= hard and hard >= 111
+_, final = dialogue.episode_segment_budget('brief', 3, 2, 1, 334, 220)
+assert final == 114
+catalog = dialogue.evidence_catalog({'voxloom_primary_evidence': [{'source_id':'source:1','title':'Primary','content':'The system’s original evidence is available.'}]}, 'unrelated terms')
+assert catalog['P001']['source_id'] == 'source:1'
+resolved, invalid = dialogue.resolve_evidence([{'passage_id':'P001', 'claim':'A claim'}, {'excerpt':"The system's original evidence"}], catalog)
+assert len(resolved) == 2 and not invalid
+quality = load('audiobook_quality', ROOT / 'tools/audiobook-production.py')
+assert quality.words('T H E 42%') == quality.words('THE forty two percent')
+expected_words = [f'word{i}' for i in range(100)]
+assert quality.alignment(expected_words, expected_words)['coverage'] == 1
+shortened = quality.alignment(expected_words, expected_words[:40]+expected_words[60:])
+assert shortened['coverage'] == .8 and shortened['largest_omission'] == 20
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     job = str(uuid.uuid4())

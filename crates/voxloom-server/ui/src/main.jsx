@@ -150,6 +150,14 @@ function EvidenceReview({detail}) {
   return <div className="mt-3 rounded-md border p-3 space-y-2 text-sm"><p className="font-medium">{result.passed === false ? 'Material issues need repair' : 'Evidence review'}</p><div className="flex flex-wrap gap-2"><Badge variant="secondary">{result.evidence.length} evidence references</Badge>{Array.isArray(result.issues)&&<Badge variant="secondary">{result.issues.length} material issues</Badge>}{Array.isArray(result.advisory)&&<Badge variant="secondary">{result.advisory.length} editorial suggestions</Badge>}</div>{result.checkpoint_restored&&<p className="text-xs text-muted-foreground">Restored from approved checkpoint</p>}</div>
 }
 
+function AudiobookVerification({detail}) {
+  const result = detail.output
+  if (!result?.source_to_narration || !result?.narration_to_audio) return null
+  const source = result.source_to_narration
+  const speech = result.narration_to_audio
+  return <div className="mt-3 rounded-md border p-3 space-y-2 text-sm"><p className="font-medium">{result.passed ? 'Chapter verified' : 'Chapter needs repair'}</p><dl className="grid grid-cols-2 gap-2 tabular-nums"><dt>Source words</dt><dd>{source.expected_words.toLocaleString()}</dd><dt>Narration words</dt><dd>{source.actual_words.toLocaleString()}</dd><dt>Recognised audio words</dt><dd>{speech.actual_words.toLocaleString()}</dd><dt>Source coverage</dt><dd>{(source.coverage*100).toFixed(1)}%</dd><dt>Speech coverage</dt><dd>{(speech.coverage*100).toFixed(1)}%</dd><dt>Duration</dt><dd>{(result.duration_seconds/60).toFixed(2)} min</dd><dt>Words per minute</dt><dd>{result.words_per_minute}</dd></dl>{result.duration_warning&&<p className="text-muted-foreground">Unusual narration speed</p>}</div>
+}
+
 function FishProgress({job}) {
   const progress = job.speech_progress
   const audiobookPercent = job.kind==='audiobook' ? job.generation_progress?.match(/^\s*(\d+(?:\.\d+)?)%/) : null
@@ -208,7 +216,7 @@ function PipelineInspector({ book, onClose }) {
         <div className="rounded-lg border p-4 min-w-0 max-h-[65dvh] overflow-y-auto">
           <p className="text-sm text-muted-foreground" role="status">{copyMessage}</p>
           {!detail ? <p className="text-sm text-muted-foreground">{selected?'Loading step…':'Select a step to inspect its model, prompt, input and output.'}</p> : <><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-semibold">{detail.stage}</h3><Status state={detail.status}/></div><p className="text-sm text-muted-foreground mt-2">{detail.model || 'Workflow'} · {detail.started_at && new Date(detail.started_at).toLocaleString()}</p>{detail.finished_at&&detail.started_at&&<p className="text-xs text-muted-foreground">Duration {Math.max(0,Math.round((new Date(detail.finished_at)-new Date(detail.started_at))/1000))}s</p>}
-          <EvidenceReview detail={detail}/>{sections.filter(key=>detail[key]!=null).map(key=>{const content=typeof detail[key]==='string'?detail[key]:JSON.stringify(detail[key],null,2);return <div key={key} className="mt-4"><div className="flex items-center justify-between"><h4 className="text-sm font-medium capitalize">{key}</h4><Button size="sm" variant="ghost" aria-label={`Copy ${key}`} onClick={()=>copy(content)}>Copy</Button></div><pre className="mt-1 rounded-md bg-muted p-3 text-sm whitespace-pre-wrap wrap-anywhere font-mono select-text">{content}</pre></div>})}</>}
+          <EvidenceReview detail={detail}/><AudiobookVerification detail={detail}/>{sections.filter(key=>detail[key]!=null).map(key=>{const content=typeof detail[key]==='string'?detail[key]:JSON.stringify(detail[key],null,2);return <div key={key} className="mt-4"><div className="flex items-center justify-between"><h4 className="text-sm font-medium capitalize">{key}</h4><Button size="sm" variant="ghost" aria-label={`Copy ${key}`} onClick={()=>copy(content)}>Copy</Button></div><pre className="mt-1 rounded-md bg-muted p-3 text-sm whitespace-pre-wrap wrap-anywhere font-mono select-text">{content}</pre></div>})}</>}
         </div>
       </div>
     </CardContent></DialogContent></Dialog>

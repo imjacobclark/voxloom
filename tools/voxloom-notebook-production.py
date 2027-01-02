@@ -93,9 +93,9 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
     maximum = word_limit(format_name, length)
     if primary_words and primary_words < 1500:
         maximum = min(maximum, max(300, primary_words * 2))
-        segments = min(segments, max(3, (maximum + 499) // 500))
+        segments = min(segments, max(2, (maximum + 249) // 250))
     preferences = json.dumps({'editorial': editorial_model, 'length': length, 'audience': audience, 'focus': focus, 'segments': segments, 'maximum': maximum}, sort_keys=True)
-    name = f'voxloom_production_{format_name}_v6_{mode}_' + hashlib.sha256(preferences.encode()).hexdigest()[:16]
+    name = f'voxloom_production_{format_name}_v7_{mode}_' + hashlib.sha256(preferences.encode()).hexdigest()[:16]
     profile = await EpisodeProfile.get_by_name(name)
     if not profile:
         profile = EpisodeProfile(name=name, description=f'Voxloom {format_name} production',
@@ -110,7 +110,7 @@ async def prepare_production(notebook_id, episode_profile_name, speaker_profile_
         if mode == 'turbo' and 'VOXLOOM_TURBO_PRODUCTION' not in profile.default_briefing:
             profile.default_briefing += '\nVOXLOOM_TURBO_PRODUCTION'
         await profile.save()
-    provenance = {'production_version': 6, 'source_revision': hashlib.sha256(context.encode()).hexdigest(), 'editorial_model_id': editorial_model, 'evidence_status': 'supplemented' if external else 'source_only', 'trace_job': production.get('trace_job'), 'turbo_model_id':turbo_model, 'generation_mode':mode, 'notebook_id': str(notebook.id), 'source_ids': source_ids,
+    provenance = {'production_version': 7, 'source_revision': hashlib.sha256(context.encode()).hexdigest(), 'editorial_model_id': editorial_model, 'evidence_status': 'supplemented' if external else 'source_only', 'trace_job': production.get('trace_job'), 'turbo_model_id':turbo_model, 'generation_mode':mode, 'notebook_id': str(notebook.id), 'source_ids': source_ids,
                   'research_note_ids': note_ids, 'external_source_ids': external_ids, 'external_sources': [{k: source[k] for k in ('source_id', 'title', 'url')} for source in external], 'format': format_name, 'length': length, 'audience': audience, 'focus': focus, 'word_limit': maximum}
     return profile.name, speakers.name, context, provenance
 
