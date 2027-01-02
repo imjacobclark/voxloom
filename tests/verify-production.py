@@ -101,6 +101,7 @@ assert quality.words('T H E 42%') == quality.words('THE forty two percent')
 assert quality.words('Handout19, 3.8 MB, 2026.') == quality.words('Handout nineteen, three point eight M B, twenty twenty-six.')
 assert quality.words('35275') == quality.words('thirty-five thousand, two hundred and seventy-five')
 assert quality.words('2026') == quality.words('two thousand and twenty-six')
+assert quality.words('et al. x = 2 × 3') == quality.words('and others. x equals two times three')
 assert quality.words('arXiv:2607.00533') != quality.words('arXiv:2607.533')
 expected_words = [f'word{i}' for i in range(100)]
 assert quality.alignment(expected_words, expected_words)['coverage'] == 1

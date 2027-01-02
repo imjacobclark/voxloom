@@ -1,5 +1,19 @@
 --- a/lib/core.py
 +++ b/lib/core.py
+@@ -2295,8 +2295,11 @@
+             break_between_alnum_re = re.compile(rf'(?<=[\w]){break_token}(?=[\w])', flags=re.UNICODE)
+             text = strip_break_spaces_re.sub(sml_token('break'), text)
+             text = break_between_alnum_re.sub(' ', text)
+-            # strip non-prose content; preserves math signs for math2words
+-            text = non_text_filter(text)
++            # The canonical Voxloom narration EPUB has already been extracted
++            # and checked against its source manifest. Preserve technical
++            # expressions, citations and links instead of discarding them.
++            if not os.environ.get('VOXLOOM_NARRATION_PLAN'):
++                text = non_text_filter(text)
+             # escape all SML tags to not be touched by any text treatment
+             text, sml_blocks = escape_sml(text)
+             text = abbreviations2words(text, lang)
 @@ -4557,7 +4557,12 @@
                  start_sentence = 0
                  chapter_audio_file = os.path.join(chapters_dir, f'{block_id}.{default_audio_proc_format}')

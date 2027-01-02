@@ -25,6 +25,8 @@ def words(text):
     text = re.sub(r'\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b', lambda m: ''.join(m.group().split()), text)
     text = re.sub(r'\b(?:[A-Z]\s+)+[A-Z]\b', lambda m: ''.join(m.group().split()), text)
     text = text.replace('%', ' percent ').replace('&', ' and ')
+    text = text.replace('×', ' times ').replace('=', ' equals ').replace('@', ' at ')
+    text = re.sub(r'\bet\s+al\b', 'and others', text, flags=re.I)
     text = re.sub(r'(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])', ' ', text)
     text = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', text)
     text = re.sub(r'\bvs\b', 'versus', text, flags=re.I)

@@ -76,6 +76,23 @@ let
       fi
       printf '%s\n' "$session" > "$marker"
     fi
+    ${lib.optionalString (fish.enable && fish.gpuOnly) ''
+      # A source-coverage failure cannot be repaired by reusing the old
+      # converter session. Keep its diagnostics and audio, and start a fresh
+      # deterministic session once with the corrected extraction pipeline.
+      job_dir="$(${pkgs.coreutils}/bin/dirname "$output")"
+      report="$job_dir/audiobook-quality.json"
+      recovery_audio="$job_dir/.source-recovery-v1-output"
+      if [ -s "$report" ] && ${pkgs.jq}/bin/jq -e 'any(.[]; .source_passed == false)' "$report" >/dev/null; then
+        session=$(${pkgs.python3}/bin/python3 -c 'import sys, uuid; print(uuid.uuid5(uuid.NAMESPACE_URL, "voxloom-source-recovery-v1/" + sys.argv[1]))' "$(${pkgs.coreutils}/bin/basename "$job_dir")")
+        if [ ! -e "$recovery_audio" ] && [ -d "$output" ]; then
+          mv "$output" "$recovery_audio"
+        fi
+        mkdir -p "$output"
+        printf '%s\n' "$session" > "$marker.partial"
+        mv "$marker.partial" "$marker"
+      fi
+    ''}
     convert() {
       printf 'r\n' | ${ebook} --headless --workflow "$session" --ebook "$1" --language "$3" ${engineArgs} --device "$4" --output_dir "$2" --output_format m4b
     }

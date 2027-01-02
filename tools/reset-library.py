@@ -447,6 +447,8 @@ def reconcile_article(config):
                             remove(Path(config['scratch']) / f'proc-{job}')
                             session = uuid.uuid5(uuid.NAMESPACE_URL, f'voxloom-production-v3/{job}')
                             remove(Path(config['scratch']) / f'proc-{session}')
+                            session = uuid.uuid5(uuid.NAMESPACE_URL, f'voxloom-source-recovery-v1/{job}')
+                            remove(Path(config['scratch']) / f'proc-{session}')
                 fingerprint = hashlib.sha256(identity.encode()).hexdigest()
                 for folder in ('.notebook-import', '.notebook-research', '.web-research'):
                     remove(work / folder / fingerprint)
